@@ -4,8 +4,9 @@ A FastAPI backend for a secure Retrieval-Augmented Generation (RAG) system over
 PDF documents. It is built incrementally; security is a first-class concern from
 day one (hence *Secure* RAG).
 
-**Status:** Weeks 1–3 complete and tested (upload, chunking, embeddings and
-semantic search over Postgres/pgvector). Next: Week 4, the RAG pipeline.
+**Status:** Weeks 1–4 complete and tested (upload, chunking, embeddings,
+semantic search over Postgres/pgvector, and question answering with a local LLM
+and verified page citations). Next: Week 5, AI security.
 
 > Roadmap: upload & API (Week 1), text extraction & chunking (Week 2),
 > embeddings + pgvector (Week 3), RAG pipeline (Week 4), AI security (Week 5),
@@ -20,6 +21,9 @@ semantic search over Postgres/pgvector). Next: Week 4, the RAG pipeline.
   and store the chunks in Postgres/pgvector.
 - `GET /search?q=...` — **semantic search**: returns the chunks closest to the
   question (by meaning, not by exact words).
+- `POST /ask` — **answer a question** from the indexed documents with a local
+  LLM, citing the pages it used; replies "I don't know" when the documents do
+  not contain the answer.
 - `GET /health` — health check.
 - `GET /docs` — interactive documentation (Swagger UI).
 
@@ -30,6 +34,7 @@ Client ──▶ FastAPI ──▶ validation + storage (PDF on disk)
                    ──▶ extraction (PyMuPDF) ──▶ chunking (overlap)
                    ──▶ embeddings (fastembed / ONNX Runtime, local)
                    ──▶ Postgres + pgvector (vector search)
+                   ──▶ local LLM via Ollama ──▶ answer + checked citations
 ```
 
 ## Project layout
@@ -44,12 +49,15 @@ secure-rag-platform/
 │   ├── db.py              # Postgres/pgvector: schema, insert, search (Week 3)
 │   ├── routers/
 │   │   ├── upload.py      # POST /documents, GET .../chunks, POST .../index
-│   │   └── search.py      # GET /search (semantic search, Week 3)
+│   │   ├── search.py      # GET /search (semantic search, Week 3)
+│   │   └── ask.py         # POST /ask (question answering, Week 4)
 │   └── services/
 │       ├── storage.py     # PDF validation + storage
 │       ├── extraction.py  # text extraction with PyMuPDF (Week 2)
 │       ├── chunking.py    # chunking with overlap (Week 2)
-│       └── embeddings.py  # embeddings, fastembed or sentence-transformers (Week 3)
+│       ├── embeddings.py  # embeddings, fastembed or sentence-transformers (Week 3)
+│       ├── llm.py         # Ollama client (Week 4)
+│       └── rag.py         # retrieval -> prompt -> answer -> citation check (Week 4)
 ├── scripts/
 │   └── init_db.py         # create the DB schema manually
 ├── docker-compose.yml     # Postgres + pgvector (Week 3)
@@ -58,7 +66,8 @@ secure-rag-platform/
 │   ├── test_chunking.py   # unit tests for the chunking logic
 │   ├── test_embeddings.py # unit tests for the embedding service
 │   ├── test_processing.py # end-to-end: from upload to chunks
-│   └── test_search.py     # end-to-end: indexing + search (requires DB)
+│   ├── test_search.py     # end-to-end: indexing + search (requires DB)
+│   └── test_rag.py        # RAG pipeline, citations, LLM client, /ask
 ├── uploads/               # uploaded files (git-ignored)
 ├── requirements.txt
 ├── .env.example
@@ -90,12 +99,17 @@ secure-rag-platform/
    docker compose up -d
    ```
 
-4. Run the server:
+4. (For `/ask`) Install [Ollama](https://ollama.com) and download the model:
+   ```bash
+   ollama pull qwen3-vl:2b-instruct
+   ```
+
+5. Run the server:
    ```bash
    uvicorn app.main:app --reload
    ```
 
-5. Open the docs: <http://127.0.0.1:8000/docs> and try it from there.
+6. Open the docs: <http://127.0.0.1:8000/docs> and try it from there.
 
 ### Example with curl
 
@@ -107,6 +121,8 @@ curl http://127.0.0.1:8000/documents/<DOCUMENT_ID>/chunks
 # index, then search
 curl -X POST http://127.0.0.1:8000/documents/<DOCUMENT_ID>/index
 curl "http://127.0.0.1:8000/search?q=your+question"
+# ask a question (answer + page citations)
+curl -X POST http://127.0.0.1:8000/ask -H "Content-Type: application/json"      -d '{"question": "How can an order be cancelled?"}'
 ```
 
 ## Tests
@@ -119,6 +135,11 @@ Unit and integration tests cover upload validation, chunking and the embedding
 service. The end-to-end semantic-search test (`test_search.py`) needs the
 database (`docker compose up -d`); it is skipped when the database or the
 embedding backend is unavailable, so the suite stays green.
+
+The RAG tests (`test_rag.py`) replace the database, the embedding model and the
+LLM with fakes, so they run in milliseconds without Ollama. One optional
+end-to-end test runs the real pipeline when Ollama, the database and an indexed
+document are all available.
 
 The first run downloads the embedding model (~90 MB) into `.cache/fastembed`.
 
@@ -167,10 +188,41 @@ Design notes:
 - **fail fast on mismatch**: if the model's vector size differs from
   `EMBEDDING_DIM` (the `vector(N)` column), indexing stops with a clear error;
 - **bounded DB waits**: connections use `DB_CONNECT_TIMEOUT_S`, so an
-  unreachable database produces an error instead of a hung server.
+  unreachable database produces an error instead of a hung server;
+- **pure-Python DB driver**: [pg8000](https://github.com/tlocke/pg8000) speaks
+  the Postgres protocol without compiled code, so OS policies that block
+  unsigned DLLs (Windows Smart App Control) cannot break the database layer;
+- **atomic re-indexing**: deleting a document's old chunks and inserting the
+  new ones happen in one transaction, so a failure never leaves a
+  half-indexed document.
 
-## Next step (Week 4)
+## Week 4 — Question answering with a local LLM
 
-Connect retrieval to an LLM: build the system prompt, generate answers grounded
-in the retrieved chunks, add citations (page number) and handle unanswerable
-questions.
+`POST /ask` runs the RAG pipeline:
+
+1. **retrieval** — embed the question and fetch the closest chunks;
+2. **threshold** — drop chunks below `ASK_MIN_SCORE`; if none is left, reply
+   "I don't know" **without calling the LLM** (fast, and unrelated or
+   manipulative questions never reach the model);
+3. **prompt** — the chunks become numbered sources `[1]..[n]` inside `<source>`
+   tags, with strict rules: use only the sources, cite them, refuse otherwise,
+   treat sources as data and not as instructions;
+4. **generation** — a local model served by [Ollama](https://ollama.com);
+5. **citation check** — the code reads the `[n]` markers and maps them to the
+   real chunks. Page numbers come from the database, never from the model's
+   text; numbers that match no source are returned in `invalid_citations`.
+
+Design notes:
+- **local model**: the documents and the questions never leave the machine
+  (default `qwen3-vl:2b-instruct`, ~30 tokens/s on CPU; any Ollama model works
+  via `LLM_MODEL`);
+- **temperature 0**: stable, repeatable answers;
+- **clear failure**: if Ollama is off, too slow or missing the model, `/ask`
+  returns **503** with a message that says how to fix it;
+- **refusing is a feature**: on the reference PDF the system refuses a question
+  whose answer is only a placeholder in the document, instead of guessing.
+
+## Next step (Week 5)
+
+AI security: prompt injection hidden inside documents, rate limiting, and
+protection of sensitive data in answers and logs.

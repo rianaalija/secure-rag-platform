@@ -25,12 +25,12 @@ except Exception:  # ImportError, OSError (blocked DLLs), etc.
 
 pytest.importorskip("pgvector")
 pymupdf = pytest.importorskip("pymupdf")
-import psycopg  # noqa: E402
+from app import db  # noqa: E402
 
 
 def _db_available() -> bool:
     try:
-        psycopg.connect(Settings().database_url, connect_timeout=2).close()
+        db.connect(Settings(), vectors=False).close()
         return True
     except Exception:
         return False
@@ -87,8 +87,4 @@ def test_index_and_search(client):
     assert 0.0 < results[0]["score"] <= 1.0
 
     # Cleanup: remove this document's chunks from the dev DB.
-    conn = psycopg.connect(Settings().database_url)
-    with conn.cursor() as cur:
-        cur.execute("DELETE FROM chunks WHERE document_id = %s", (document_id,))
-    conn.commit()
-    conn.close()
+    db.delete_document(Settings(), document_id)

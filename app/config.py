@@ -45,6 +45,23 @@ class Settings(BaseSettings):
     # Default number of chunks returned by a search.
     search_top_k: int = 5
 
+    # LLM that writes the answers (Week 4). Runs locally through Ollama.
+    llm_backend: Literal["ollama"] = "ollama"
+    # Any model pulled with `ollama pull <name>`; changing it needs no re-indexing.
+    llm_model: str = "qwen3-vl:2b-instruct"
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    # 0 = always pick the most likely word: steadier, less "creative" answers.
+    llm_temperature: float = 0.0
+    # Context window we ask Ollama for (question + sources + answer, in tokens).
+    llm_context_tokens: int = 8192
+    # Seconds to wait for an answer; a local model on CPU can be slow.
+    llm_timeout_s: float = 120.0
+    # How many chunks the /ask endpoint gives the LLM.
+    ask_top_k: int = 5
+    # Chunks scoring below this cosine similarity are not given to the LLM.
+    # If none is left, /ask answers "I don't know" without calling the LLM.
+    ask_min_score: float = 0.2
+
     # Whitelist of allowed types. We do not trust the file extension:
     # we check both the declared content-type and the real "magic bytes".
     allowed_content_types: tuple[str, ...] = ("application/pdf",)

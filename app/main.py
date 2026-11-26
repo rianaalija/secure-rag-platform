@@ -22,7 +22,7 @@ from fastapi import FastAPI
 from app import db
 from app.config import get_settings
 from app.errors import register_exception_handlers
-from app.routers import search, upload
+from app.routers import ask, search, upload
 from app.schemas import HealthResponse
 
 logger = logging.getLogger("secure_rag")
@@ -51,16 +51,17 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Secure RAG Intelligence Platform",
         description=(
-            "API for PDF upload, chunking, embeddings and semantic search "
-            "(Weeks 1-3)."
+            "API for PDF upload, chunking, embeddings, semantic search and "
+            "question answering with a local LLM (Weeks 1-4)."
         ),
-        version="0.3.0",
+        version="0.4.0",
         lifespan=lifespan,
     )
 
     register_exception_handlers(app)
     app.include_router(upload.router)
     app.include_router(search.router)
+    app.include_router(ask.router)
 
     @app.get("/health", response_model=HealthResponse, tags=["system"])
     async def health() -> HealthResponse:

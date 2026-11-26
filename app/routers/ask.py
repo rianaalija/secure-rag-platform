@@ -1,0 +1,52 @@
+"""Question answering endpoint (Week 4).
+
+POST /ask runs the full RAG pipeline (see app/services/rag.py) and returns the
+answer with citations resolved to document + page.
+
+Note: this is a plain `def` (not `async def`). The work inside is blocking
+(database, embedding model, a local LLM that may take seconds), so FastAPI runs
+it in a worker thread and the server keeps serving other requests meanwhile.
+"""
+
+from typing import Annotated
+
+from fastapi import APIRouter, Depends
+
+from app.config import Settings, get_settings
+from app.schemas import AskRequest, AskResponse, CitationOut
+from app.services.rag import answer_question
+
+router = APIRouter(tags=["ask"])
+
+SNIPPET_CHARS = 200
+
+
+@router.post(
+    "/ask",
+    response_model=AskResponse,
+    summary="Answer a question from the indexed documents, with page citations",
+)
+def ask(
+    body: AskRequest,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> AskResponse:
+    result = answer_question(body.question, settings, body.top_k)
+    return AskResponse(
+        question=result.question,
+        answer=result.answer,
+        answered=result.answered,
+        citations=[
+            CitationOut(
+                source=c.source,
+                document_id=c.hit.document_id,
+                page_number=c.hit.page_number,
+                chunk_index=c.hit.chunk_index,
+                score=c.hit.score,
+                snippet=" ".join(c.hit.text.split())[:SNIPPET_CHARS],
+            )
+            for c in result.citations
+        ],
+        invalid_citations=result.invalid_citations,
+        model=result.model,
+        sources_given=result.sources_given,
+    )

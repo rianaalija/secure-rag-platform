@@ -57,6 +57,14 @@ class InvalidDocumentIdError(AppError):
     http_status = status.HTTP_400_BAD_REQUEST
 
 
+class LLMUnavailableError(AppError):
+    """The language model could not produce an answer (not running, missing
+    model, timeout). 503 = a dependency of ours is temporarily unavailable."""
+
+    code = "llm_unavailable"
+    http_status = status.HTTP_503_SERVICE_UNAVAILABLE
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     """Attach the exception handlers to the FastAPI app."""
 

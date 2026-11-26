@@ -18,8 +18,12 @@ numpy>=1.26                  # vectors
 # Optional alternative backend (EMBEDDING_BACKEND=sentence-transformers).
 # Pulls PyTorch (large); not needed with the default backend.
 # sentence-transformers>=3.0
-psycopg[binary]>=3.2        # Postgres driver (v3)
-pgvector>=0.3               # integration of the `vector` type with psycopg
+pg8000>=1.31               # Postgres driver, pure Python (no DLL to block)
+pgvector>=0.3               # `vector` type support (module pgvector.pg8000)
+
+# --- LLM (Week 4) ---
+# The model runs in Ollama (https://ollama.com), installed separately.
+httpx>=0.27            # HTTP client used to call Ollama (also used by tests)
 
 # --- File validation (optional but recommended) ---
 # Verifies the real file type (magic bytes). If not installed, the code still
@@ -30,4 +34,3 @@ python-magic>=0.4.27     ; sys_platform != "win32"
 
 # --- Tests ---
 pytest>=8.3
-httpx>=0.27            # test client for FastAPI

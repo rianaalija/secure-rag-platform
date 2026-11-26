@@ -70,6 +70,38 @@ class SearchResponse(BaseModel):
     results: list[SearchHitOut]
 
 
+class AskRequest(BaseModel):
+    """A question for the RAG pipeline (Week 4)."""
+
+    question: str = Field(..., min_length=1, max_length=1000, description="The question to answer.")
+    top_k: int | None = Field(
+        default=None, ge=1, le=20, description="How many chunks to give the LLM (default from config)."
+    )
+
+
+class CitationOut(BaseModel):
+    """A source the answer cites, resolved from the database (not from the model's text)."""
+
+    source: int = Field(..., description="The [n] marker used in the answer.")
+    document_id: str
+    page_number: int
+    chunk_index: int
+    score: float = Field(..., description="Retrieval similarity of this chunk.")
+    snippet: str = Field(..., description="Beginning of the cited chunk.")
+
+
+class AskResponse(BaseModel):
+    question: str
+    answer: str
+    answered: bool = Field(..., description="False when the documents do not contain the answer.")
+    citations: list[CitationOut]
+    invalid_citations: list[int] = Field(
+        ..., description="[n] markers in the answer that match no source (a warning sign)."
+    )
+    model: str | None = Field(..., description="LLM used; null if no LLM call was needed.")
+    sources_given: int = Field(..., description="How many chunks the LLM received.")
+
+
 class HealthResponse(BaseModel):
     status: str = "ok"
     environment: str
