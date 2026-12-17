@@ -88,3 +88,24 @@ def test_index_and_search(client):
 
     # Cleanup: remove this document's chunks from the dev DB.
     db.delete_document(Settings(), document_id)
+
+
+def test_upload_indexes_automatically(client):
+    # Upload only: NO call to POST /documents/{id}/index (Week 5).
+    pdf = _make_pdf(PAGE_CATS, PAGE_CARS)
+    up = client.post("/documents", files={"file": ("doc.pdf", io.BytesIO(pdf), "application/pdf")})
+    assert up.status_code == 201, up.text
+    document_id = up.json()["document_id"]
+
+    try:
+        assert up.json()["chunks_indexed"] > 0
+
+        # The document is already searchable. Other documents may be in the dev
+        # DB, so we look for a hit from this one instead of relying on rank 1.
+        res = client.get("/search", params={"q": "which animals purr?", "top_k": 5})
+        assert res.status_code == 200, res.text
+        hits = [r for r in res.json()["results"] if r["document_id"] == document_id]
+        assert hits, "the uploaded document was not found by the search"
+        assert hits[0]["page_number"] == 1
+    finally:
+        db.delete_document(Settings(), document_id)

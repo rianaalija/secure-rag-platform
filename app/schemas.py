@@ -15,6 +15,9 @@ class UploadResponse(BaseModel):
     filename: str = Field(..., description="Original name of the uploaded file.")
     size_bytes: int = Field(..., description="File size in bytes.")
     content_type: str = Field(..., description="Verified MIME type of the file.")
+    chunks_indexed: int = Field(
+        ..., description="Number of chunks indexed (0 for a PDF without text)."
+    )
     message: str = Field(default="Upload completed successfully.")
 
 

@@ -6,19 +6,31 @@ day one (hence *Secure* RAG).
 
 **Status:** Weeks 1–4 complete and tested (upload, chunking, embeddings,
 semantic search over Postgres/pgvector, and question answering with a local LLM
-and verified page citations). Next: Week 5, AI security.
+and verified page citations). Week 5, AI security, is in progress (step 1 done:
+upload indexes automatically).
 
 > Roadmap: upload & API (Week 1), text extraction & chunking (Week 2),
-> embeddings + pgvector (Week 3), RAG pipeline (Week 4), AI security (Week 5),
-> evaluation (Week 6), production/Docker (Week 7), portfolio (Week 8).
+> embeddings + pgvector (Week 3), RAG pipeline (Week 4), then:
+> - **Week 5, AI security:** auto-indexing upload (done), API-key
+>   authentication with per-user documents, rate limiting on `/ask` (429),
+>   prompt-injection attack set + defences (indexing-time scan, output check,
+>   stricter prompt), PII masking in answers and logs, security tests with
+>   mutation checks.
+> - **Week 6, evaluation:** a question set with expected answers.
+> - **Week 7, Docker/production + user flow:** store the original filename in
+>   the DB, `GET /documents`, `PATCH /documents/{id}` rename,
+>   `DELETE /documents/{id}`.
+> - **Week 8, frontend + portfolio:** plain HTML/JS page served by FastAPI.
 
 ## What it does
 
-- `POST /documents` — upload a PDF. Validates the file and stores it on disk.
+- `POST /documents` — upload a PDF; it is validated, stored and indexed
+  automatically (ready for search and `/ask` right away).
 - `GET /documents/{document_id}/chunks` — extract the PDF text and split it into
   *chunks* with overlap, keeping page number and offsets.
-- `POST /documents/{document_id}/index` — extract, split, compute **embeddings**
-  and store the chunks in Postgres/pgvector.
+- `POST /documents/{document_id}/index` — **re-index** a document: extract,
+  split, compute **embeddings** and store the chunks in Postgres/pgvector
+  (upload already does this; use it e.g. after changing the chunking settings).
 - `GET /search?q=...` — **semantic search**: returns the chunks closest to the
   question (by meaning, not by exact words).
 - `POST /ask` — **answer a question** from the indexed documents with a local
@@ -53,6 +65,7 @@ secure-rag-platform/
 │   │   └── ask.py         # POST /ask (question answering, Week 4)
 │   └── services/
 │       ├── storage.py     # PDF validation + storage
+│       ├── indexing.py    # extract -> chunk -> embed -> store (Week 5)
 │       ├── extraction.py  # text extraction with PyMuPDF (Week 2)
 │       ├── chunking.py    # chunking with overlap (Week 2)
 │       ├── embeddings.py  # embeddings, fastembed or sentence-transformers (Week 3)
@@ -114,13 +127,14 @@ secure-rag-platform/
 ### Example with curl
 
 ```bash
-# upload
+# upload (also indexes the document)
 curl -F "file=@path/to/document.pdf" http://127.0.0.1:8000/documents
 # inspect chunks
 curl http://127.0.0.1:8000/documents/<DOCUMENT_ID>/chunks
-# index, then search
-curl -X POST http://127.0.0.1:8000/documents/<DOCUMENT_ID>/index
+# search
 curl "http://127.0.0.1:8000/search?q=your+question"
+# re-index (only needed after changing the chunking settings)
+curl -X POST http://127.0.0.1:8000/documents/<DOCUMENT_ID>/index
 # ask a question (answer + page citations)
 curl -X POST http://127.0.0.1:8000/ask -H "Content-Type: application/json"      -d '{"question": "How can an order be cancelled?"}'
 ```
@@ -168,7 +182,7 @@ Design notes:
 ## Week 3 — Embeddings and semantic search
 
 Flow: upload a PDF, **index** it (`POST .../index`), then run **semantic
-search** (`GET /search`).
+search** (`GET /search`). Since Week 5 the upload indexes automatically.
 
 Key concepts:
 - **embedding**: a text becomes a 384-number vector capturing its meaning
@@ -222,7 +236,8 @@ Design notes:
 - **refusing is a feature**: on the reference PDF the system refuses a question
   whose answer is only a placeholder in the document, instead of guessing.
 
-## Next step (Week 5)
+## Next step (Week 5, in progress)
 
-AI security: prompt injection hidden inside documents, rate limiting, and
-protection of sensitive data in answers and logs.
+Step 1 is done: uploads are indexed automatically. Still to do: API-key
+authentication with per-user documents, rate limiting, prompt injection hidden
+inside documents, and protection of sensitive data in answers and logs.

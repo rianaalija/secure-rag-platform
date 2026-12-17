@@ -3,6 +3,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 
 from app.config import Settings, get_settings
 from app.schemas import (
@@ -13,10 +14,9 @@ from app.schemas import (
     UploadResponse,
 )
 from app.services.chunking import chunk_document
-from app.services.embeddings import embed_texts
 from app.services.extraction import extract_text
+from app.services.indexing import index_stored_document
 from app.services.storage import resolve_document_path, validate_and_store
-from app import db
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -25,29 +25,45 @@ router = APIRouter(prefix="/documents", tags=["documents"])
     "",
     response_model=UploadResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Upload a PDF document",
+    summary="Upload a PDF document and index it",
     responses={
         413: {"model": ErrorResponse, "description": "File too large"},
         415: {"model": ErrorResponse, "description": "Unsupported file type"},
-        422: {"model": ErrorResponse, "description": "Empty or corrupted file"},
+        422: {"model": ErrorResponse, "description": "Empty, corrupted or unreadable PDF"},
+        500: {"model": ErrorResponse, "description": "Indexing failed (database or embeddings)"},
     },
 )
 async def upload_document(
     settings: Annotated[Settings, Depends(get_settings)],
     file: Annotated[UploadFile, File(description="The PDF file to upload.")],
 ) -> UploadResponse:
-    """Receive a PDF, validate it and store it.
+    """Receive a PDF, validate it, store it and index it.
 
-    Validation and storage live in the `storage` service; here the router only
-    orchestrates and builds the response. On problems, the service raises domain
-    exceptions handled centrally in `errors.py`.
+    Validation and storage live in the `storage` service, indexing in the
+    `indexing` service; here the router only orchestrates and builds the
+    response. On problems, the services raise domain exceptions handled
+    centrally in `errors.py`.
+
+    The upload is atomic: if indexing fails, the stored file is deleted, so a
+    document is never left on disk without its chunks.
     """
     stored = await validate_and_store(file, settings)
+    try:
+        # Indexing is blocking work (embeddings, database): run it in a worker
+        # thread so the event loop keeps serving other requests meanwhile.
+        chunks_indexed = await run_in_threadpool(
+            index_stored_document, stored.document_id, settings
+        )
+    except BaseException:
+        stored.path.unlink(missing_ok=True)
+        raise
+
     return UploadResponse(
         document_id=stored.document_id,
         filename=stored.original_filename,
         size_bytes=stored.size_bytes,
         content_type=stored.content_type,
+        chunks_indexed=chunks_indexed,
     )
 
 
@@ -101,7 +117,7 @@ async def get_document_chunks(
 @router.post(
     "/{document_id}/index",
     response_model=IndexResponse,
-    summary="Extract, split, compute embeddings and store in the DB",
+    summary="Re-index a document: extract, split, compute embeddings and store in the DB",
     responses={
         400: {"model": ErrorResponse, "description": "Invalid document_id"},
         404: {"model": ErrorResponse, "description": "Document not found"},
@@ -112,27 +128,14 @@ async def index_document(
     document_id: str,
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> IndexResponse:
-    """Full ingestion pipeline for an already-uploaded document:
+    """Re-run the ingestion pipeline for an already-uploaded document:
 
     text extraction -> chunking -> embeddings -> store in Postgres/pgvector.
-    Re-indexing the same document replaces the previous chunks (idempotent).
+    Upload already indexes automatically; this endpoint is for re-indexing
+    (e.g. after changing the chunking settings). Re-indexing the same document
+    replaces the previous chunks (idempotent).
     """
-    path = resolve_document_path(document_id, settings)
-    extracted = extract_text(path)
-    chunks = chunk_document(
-        document_id=document_id,
-        extracted=extracted,
-        chunk_size=settings.chunk_size_chars,
-        overlap=settings.chunk_overlap_chars,
-    )
-
-    # A single encode call for all chunks: much more efficient than one at a time.
-    vectors = embed_texts([c.text for c in chunks], settings) if chunks else []
-    rows = [
-        (c.index, c.page_number, c.text, vec)
-        for c, vec in zip(chunks, vectors)
-    ]
-    count = db.replace_document_chunks(settings, document_id, rows)
+    count = await run_in_threadpool(index_stored_document, document_id, settings)
 
     return IndexResponse(
         document_id=document_id,
