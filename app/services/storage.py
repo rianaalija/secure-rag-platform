@@ -123,14 +123,19 @@ async def validate_and_store(file: UploadFile, settings: Settings) -> StoredDocu
     )
 
 
+def validate_document_id(document_id: str) -> None:
+    """Raise InvalidDocumentIdError unless the id is the 32-hex form we generate."""
+    if not _DOCUMENT_ID_RE.match(document_id):
+        raise InvalidDocumentIdError("Invalid document_id format.")
+
+
 def resolve_document_path(document_id: str, settings: Settings) -> Path:
     """Return the path of the stored PDF for a given document_id.
 
     - Validates the id format (no path traversal).
     - Checks that the file actually exists, otherwise 404.
     """
-    if not _DOCUMENT_ID_RE.match(document_id):
-        raise InvalidDocumentIdError("Invalid document_id format.")
+    validate_document_id(document_id)
 
     path = settings.upload_path / f"{document_id}.pdf"
     if not path.is_file():

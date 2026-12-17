@@ -57,6 +57,14 @@ class InvalidDocumentIdError(AppError):
     http_status = status.HTTP_400_BAD_REQUEST
 
 
+class AuthenticationError(AppError):
+    """Missing or unknown API key. The same generic message is used in both
+    cases, so a caller cannot tell "no key" from "wrong key"."""
+
+    code = "unauthorized"
+    http_status = status.HTTP_401_UNAUTHORIZED
+
+
 class LLMUnavailableError(AppError):
     """The language model could not produce an answer (not running, missing
     model, timeout). 503 = a dependency of ours is temporarily unavailable."""

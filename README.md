@@ -6,13 +6,13 @@ day one (hence *Secure* RAG).
 
 **Status:** Weeks 1–4 complete and tested (upload, chunking, embeddings,
 semantic search over Postgres/pgvector, and question answering with a local LLM
-and verified page citations). Week 5, AI security, is in progress (step 1 done:
-upload indexes automatically).
+and verified page citations). Week 5, AI security, is in progress (steps 1-2 done:
+upload indexes automatically; API-key authentication with per-user documents).
 
 > Roadmap: upload & API (Week 1), text extraction & chunking (Week 2),
 > embeddings + pgvector (Week 3), RAG pipeline (Week 4), then:
 > - **Week 5, AI security:** auto-indexing upload (done), API-key
->   authentication with per-user documents, rate limiting on `/ask` (429),
+>   authentication with per-user documents (done), rate limiting on `/ask` (429),
 >   prompt-injection attack set + defences (indexing-time scan, output check,
 >   stricter prompt), PII masking in answers and logs, security tests with
 >   mutation checks.
@@ -57,6 +57,7 @@ secure-rag-platform/
 │   ├── main.py            # app factory, routers, error handlers, DB startup
 │   ├── config.py          # typed configuration (environment variables)
 │   ├── schemas.py         # Pydantic response models
+│   ├── auth.py            # API-key authentication: `current_user` dependency (Week 5)
 │   ├── errors.py          # domain exceptions + centralized handlers
 │   ├── db.py              # Postgres/pgvector: schema, insert, search (Week 3)
 │   ├── routers/
@@ -79,6 +80,7 @@ secure-rag-platform/
 │   ├── test_chunking.py   # unit tests for the chunking logic
 │   ├── test_embeddings.py # unit tests for the embedding service
 │   ├── test_processing.py # end-to-end: from upload to chunks
+│   ├── test_auth.py       # API keys, 401s, per-user isolation (requires DB)
 │   ├── test_search.py     # end-to-end: indexing + search (requires DB)
 │   └── test_rag.py        # RAG pipeline, citations, LLM client, /ask
 ├── uploads/               # uploaded files (git-ignored)
@@ -112,31 +114,40 @@ secure-rag-platform/
    docker compose up -d
    ```
 
-4. (For `/ask`) Install [Ollama](https://ollama.com) and download the model:
+4. Create your API key. Every endpoint except `/health` needs one:
+   ```bash
+   python -m scripts.create_api_key alice
+   ```
+   The key is printed **once**; only its SHA-256 hash is stored, so it cannot be
+   shown again (create another user if you lose it).
+
+5. (For `/ask`) Install [Ollama](https://ollama.com) and download the model:
    ```bash
    ollama pull qwen3-vl:2b-instruct
    ```
 
-5. Run the server:
+6. Run the server:
    ```bash
    uvicorn app.main:app --reload
    ```
 
-6. Open the docs: <http://127.0.0.1:8000/docs> and try it from there.
+7. Open the docs: <http://127.0.0.1:8000/docs>, click **Authorize**, paste your
+   key (header `X-API-Key`) and try the endpoints from there.
 
 ### Example with curl
 
 ```bash
 # upload (also indexes the document)
-curl -F "file=@path/to/document.pdf" http://127.0.0.1:8000/documents
+export API_KEY=<your key>   # PowerShell: $env:API_KEY = "<your key>"
+curl -H "X-API-Key: $API_KEY" -F "file=@path/to/document.pdf" http://127.0.0.1:8000/documents
 # inspect chunks
-curl http://127.0.0.1:8000/documents/<DOCUMENT_ID>/chunks
+curl -H "X-API-Key: $API_KEY" http://127.0.0.1:8000/documents/<DOCUMENT_ID>/chunks
 # search
-curl "http://127.0.0.1:8000/search?q=your+question"
+curl -H "X-API-Key: $API_KEY" "http://127.0.0.1:8000/search?q=your+question"
 # re-index (only needed after changing the chunking settings)
-curl -X POST http://127.0.0.1:8000/documents/<DOCUMENT_ID>/index
+curl -X POST -H "X-API-Key: $API_KEY" http://127.0.0.1:8000/documents/<DOCUMENT_ID>/index
 # ask a question (answer + page citations)
-curl -X POST http://127.0.0.1:8000/ask -H "Content-Type: application/json"      -d '{"question": "How can an order be cancelled?"}'
+curl -X POST http://127.0.0.1:8000/ask -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" -d '{"question": "How can an order be cancelled?"}'
 ```
 
 ## Tests
@@ -149,6 +160,10 @@ Unit and integration tests cover upload validation, chunking and the embedding
 service. The end-to-end semantic-search test (`test_search.py`) needs the
 database (`docker compose up -d`); it is skipped when the database or the
 embedding backend is unavailable, so the suite stays green.
+
+The authentication tests (`test_auth.py`) use real users and the real embedding
+model against the database (skipped when unavailable) and check that one user
+cannot reach another's documents through `/search`, `/ask`, `/chunks` or `/index`.
 
 The RAG tests (`test_rag.py`) replace the database, the embedding model and the
 LLM with fakes, so they run in milliseconds without Ollama. One optional
@@ -236,8 +251,28 @@ Design notes:
 - **refusing is a feature**: on the reference PDF the system refuses a question
   whose answer is only a placeholder in the document, instead of guessing.
 
+## Authentication and per-user documents (Week 5, step 2)
+
+- Each user has one API key (`secrets.token_urlsafe(32)`, 256 random bits) sent
+  in the `X-API-Key` header. Only its SHA-256 hash is stored. A slow salted
+  hash (bcrypt/argon2) protects guessable passwords; a random 256-bit key
+  cannot be guessed, so a fast hash is enough and keeps the lookup cheap.
+- Missing and wrong keys get the same `401 {"error": "unauthorized"}`.
+- Every document belongs to the user who uploaded it. The owner filter is part
+  of the SQL in `db.search_similar` (`owner_id` is a required argument), so
+  `/search` and `/ask` can only ever see the caller's own chunks.
+- `/documents/{id}/chunks` and `/index` answer `404` both for a nonexistent
+  document and for one owned by someone else, so ids cannot be probed.
+- **Documents uploaded before this step have no owner** and are invisible to
+  everyone (fail closed). Re-upload them with your key.
+- No signup endpoint, roles, expiry or key rotation: users are created with
+  `scripts/create_api_key.py`.
+- Known limitation: the HNSW index is scanned first and the owner filter is
+  applied afterwards, so with many users a query can return fewer than `top_k`
+  results.
+
 ## Next step (Week 5, in progress)
 
-Step 1 is done: uploads are indexed automatically. Still to do: API-key
-authentication with per-user documents, rate limiting, prompt injection hidden
+Steps 1-2 are done: uploads are indexed automatically and every endpoint
+(except `/health`) needs an API key. Still to do: rate limiting, prompt injection hidden
 inside documents, and protection of sensitive data in answers and logs.

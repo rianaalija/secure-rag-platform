@@ -12,6 +12,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends
 
+from app.auth import User, current_user
 from app.config import Settings, get_settings
 from app.schemas import AskRequest, AskResponse, CitationOut
 from app.services.rag import answer_question
@@ -28,9 +29,10 @@ SNIPPET_CHARS = 200
 )
 def ask(
     body: AskRequest,
+    user: Annotated[User, Depends(current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AskResponse:
-    result = answer_question(body.question, settings, body.top_k)
+    result = answer_question(body.question, settings, body.top_k, owner_id=user.id)
     return AskResponse(
         question=result.question,
         answer=result.answer,

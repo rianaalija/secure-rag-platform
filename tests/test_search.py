@@ -12,6 +12,7 @@ import io
 
 import pytest
 
+from app.auth import current_user
 from app.config import Settings
 
 # The configured embedding backend may be unavailable (not installed, or its
@@ -26,6 +27,7 @@ except Exception:  # ImportError, OSError (blocked DLLs), etc.
 pytest.importorskip("pgvector")
 pymupdf = pytest.importorskip("pymupdf")
 from app import db  # noqa: E402
+from app.main import app  # noqa: E402
 
 
 def _db_available() -> bool:
@@ -63,7 +65,11 @@ def _make_pdf(*pages_text: str) -> bytes:
     return data
 
 
-def test_index_and_search(client):
+def test_index_and_search(client, make_user):
+    # These tests use a real user: ownership lives in the database.
+    user, _ = make_user()
+    app.dependency_overrides[current_user] = lambda: user
+
     # 1) Upload a 2-page PDF (cats / cars).
     pdf = _make_pdf(PAGE_CATS, PAGE_CARS)
     up = client.post("/documents", files={"file": ("doc.pdf", io.BytesIO(pdf), "application/pdf")})
@@ -90,7 +96,10 @@ def test_index_and_search(client):
     db.delete_document(Settings(), document_id)
 
 
-def test_upload_indexes_automatically(client):
+def test_upload_indexes_automatically(client, make_user):
+    user, _ = make_user()
+    app.dependency_overrides[current_user] = lambda: user
+
     # Upload only: NO call to POST /documents/{id}/index (Week 5).
     pdf = _make_pdf(PAGE_CATS, PAGE_CARS)
     up = client.post("/documents", files={"file": ("doc.pdf", io.BytesIO(pdf), "application/pdf")})

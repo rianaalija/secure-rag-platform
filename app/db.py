@@ -87,7 +87,7 @@ def _transaction(conn: Connection) -> Iterator[Connection]:
 
 
 def init_schema(settings: Settings) -> None:
-    """Create the extension, the chunks table and the similarity index.
+    """Create the extension, the users/documents/chunks tables and the similarity index.
 
     Idempotent: it can be called any number of times (IF NOT EXISTS).
     """
@@ -95,6 +95,30 @@ def init_schema(settings: Settings) -> None:
     try:
         conn.run("CREATE EXTENSION IF NOT EXISTS vector")
         with _transaction(conn):
+            # Week 5: who owns what. Only the SHA-256 hash of the API key is stored.
+            conn.run(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    id            BIGSERIAL PRIMARY KEY,
+                    username      TEXT UNIQUE NOT NULL,
+                    api_key_hash  TEXT UNIQUE NOT NULL,
+                    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """
+            )
+            conn.run(
+                """
+                CREATE TABLE IF NOT EXISTS documents (
+                    document_id  TEXT PRIMARY KEY,
+                    owner_id     BIGINT NOT NULL REFERENCES users(id),
+                    filename     TEXT NOT NULL,
+                    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+                )
+                """
+            )
+            # No foreign key from chunks to documents on purpose: chunks indexed
+            # before Week 5 have no document row. Search joins on documents, so
+            # those orphans are simply invisible (fail closed).
             conn.run(
                 f"""
                 CREATE TABLE IF NOT EXISTS chunks (
@@ -153,11 +177,67 @@ def replace_document_chunks(
         conn.close()
 
 
-def delete_document(settings: Settings, document_id: str) -> None:
-    """Remove all chunks of a document (used by tests for cleanup)."""
+def create_user(settings: Settings, username: str, api_key_hash: str) -> int:
+    """Insert a user and return its id. Raises on a duplicate username."""
     conn = connect(settings, vectors=False)
     try:
-        conn.run("DELETE FROM chunks WHERE document_id = :doc", doc=document_id)
+        rows = conn.run(
+            "INSERT INTO users (username, api_key_hash) VALUES (:u, :h) RETURNING id",
+            u=username,
+            h=api_key_hash,
+        )
+        return rows[0][0]
+    finally:
+        conn.close()
+
+
+def get_user_by_key_hash(settings: Settings, api_key_hash: str) -> tuple[int, str] | None:
+    """Return (id, username) of the user owning this key hash, or None."""
+    conn = connect(settings, vectors=False)
+    try:
+        rows = conn.run(
+            "SELECT id, username FROM users WHERE api_key_hash = :h", h=api_key_hash
+        )
+        return (rows[0][0], rows[0][1]) if rows else None
+    finally:
+        conn.close()
+
+
+def insert_document(settings: Settings, document_id: str, owner_id: int, filename: str) -> None:
+    """Record who owns a stored document."""
+    conn = connect(settings, vectors=False)
+    try:
+        conn.run(
+            "INSERT INTO documents (document_id, owner_id, filename) VALUES (:d, :o, :f)",
+            d=document_id,
+            o=owner_id,
+            f=filename,
+        )
+    finally:
+        conn.close()
+
+
+def document_owned_by(settings: Settings, document_id: str, owner_id: int) -> bool:
+    """True only if the document exists AND belongs to this user."""
+    conn = connect(settings, vectors=False)
+    try:
+        rows = conn.run(
+            "SELECT 1 FROM documents WHERE document_id = :d AND owner_id = :o",
+            d=document_id,
+            o=owner_id,
+        )
+        return bool(rows)
+    finally:
+        conn.close()
+
+
+def delete_document(settings: Settings, document_id: str) -> None:
+    """Remove a document's chunks and its ownership row (upload rollback, test cleanup)."""
+    conn = connect(settings, vectors=False)
+    try:
+        with _transaction(conn):
+            conn.run("DELETE FROM chunks WHERE document_id = :doc", doc=document_id)
+            conn.run("DELETE FROM documents WHERE document_id = :doc", doc=document_id)
     finally:
         conn.close()
 
@@ -166,20 +246,34 @@ def search_similar(
     settings: Settings,
     query_embedding: np.ndarray,
     top_k: int,
+    *,
+    owner_id: int,
 ) -> list[SearchHit]:
-    """Return the `top_k` chunks most similar to the question's vector."""
+    """Return the `top_k` chunks most similar to the question's vector,
+    among the documents owned by `owner_id`.
+
+    `owner_id` is keyword-only with no default, so a caller cannot forget it.
+    The filter lives here (not in the routers) so every path to the data is
+    covered. Documents without an owner row never match the JOIN.
+
+    Limitation: the HNSW index is scanned first and the owner filter applied
+    afterwards, so with many users a query can return fewer than `top_k` rows.
+    """
     conn = connect(settings)
     try:
         rows = conn.run(
             """
-            SELECT document_id, chunk_index, page_number, text,
-                   1 - (embedding <=> CAST(:q AS vector)) AS score
-            FROM chunks
-            ORDER BY embedding <=> CAST(:q AS vector)
+            SELECT c.document_id, c.chunk_index, c.page_number, c.text,
+                   1 - (c.embedding <=> CAST(:q AS vector)) AS score
+            FROM chunks c
+            JOIN documents d ON d.document_id = c.document_id
+            WHERE d.owner_id = :owner
+            ORDER BY c.embedding <=> CAST(:q AS vector)
             LIMIT :k
             """,
             q=query_embedding,
             k=top_k,
+            owner=owner_id,
         )
         return [
             SearchHit(

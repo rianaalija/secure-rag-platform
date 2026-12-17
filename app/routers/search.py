@@ -9,6 +9,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
 
+from app.auth import User, current_user
 from app.config import Settings, get_settings
 from app.schemas import SearchHitOut, SearchResponse
 from app.services.embeddings import embed_query
@@ -23,13 +24,14 @@ router = APIRouter(tags=["search"])
     summary="Semantic search over the indexed chunks",
 )
 async def search(
+    user: Annotated[User, Depends(current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
     q: Annotated[str, Query(min_length=1, description="The question / text to search for.")],
     top_k: Annotated[int | None, Query(ge=1, le=50, description="How many results.")] = None,
 ) -> SearchResponse:
     k = top_k or settings.search_top_k
     query_vec = embed_query(q, settings)
-    hits = db.search_similar(settings, query_vec, k)
+    hits = db.search_similar(settings, query_vec, k, owner_id=user.id)
 
     return SearchResponse(
         query=q,

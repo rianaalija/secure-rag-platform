@@ -17,7 +17,7 @@ PAGE_2 = ("The content of the second page is different. " * 20).strip()
 
 
 @pytest.fixture(autouse=True)
-def fake_indexer(monkeypatch):
+def fake_indexer(monkeypatch, memory_documents):
     """Upload now indexes automatically. These tests only need the stored file,
     so replace the indexer where the router imports it (no database needed)."""
     monkeypatch.setattr(upload, "index_stored_document", lambda document_id, settings: 0)

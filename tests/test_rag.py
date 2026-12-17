@@ -21,6 +21,7 @@ from app.config import Settings
 from app.db import SearchHit
 from app.errors import LLMUnavailableError
 from app.services import llm, rag
+from tests.conftest import FAKE_USER
 
 # ---------------------------------------------------------------- helpers
 
@@ -32,10 +33,11 @@ def _hit(page: int, score: float, text: str = "some text", idx: int = 0) -> Sear
 @pytest.fixture
 def fake_pipeline(monkeypatch):
     """Replace retrieval and LLM; return a dict to configure and inspect them."""
-    state = {"hits": [], "reply": "", "llm_calls": [], "top_k": None}
+    state = {"hits": [], "reply": "", "llm_calls": [], "top_k": None, "owner_id": None}
 
-    def fake_search(settings, query_embedding, top_k):
+    def fake_search(settings, query_embedding, top_k, *, owner_id):
         state["top_k"] = top_k
+        state["owner_id"] = owner_id
         return state["hits"]
 
     def fake_chat(messages, settings):
@@ -103,7 +105,7 @@ def test_build_messages_defuses_closing_tag_in_documents():
 
 def test_no_relevant_chunks_refuses_without_calling_llm(fake_pipeline):
     fake_pipeline["hits"] = [_hit(1, 0.05), _hit(2, 0.1)]  # all below ask_min_score (0.2)
-    result = rag.answer_question("Who is the CEO of Apple?", Settings())
+    result = rag.answer_question("Who is the CEO of Apple?", Settings(), owner_id=1)
     assert result.answered is False
     assert result.answer == rag.REFUSAL
     assert result.model is None and result.sources_given == 0
@@ -113,7 +115,7 @@ def test_no_relevant_chunks_refuses_without_calling_llm(fake_pipeline):
 def test_low_score_chunks_are_not_given_to_llm(fake_pipeline):
     fake_pipeline["hits"] = [_hit(1, 0.6, "good"), _hit(2, 0.05, "noise")]
     fake_pipeline["reply"] = "Answer [1]."
-    result = rag.answer_question("q", Settings())
+    result = rag.answer_question("q", Settings(), owner_id=1)
     assert result.sources_given == 1
     assert "noise" not in fake_pipeline["llm_calls"][0][1]["content"]
 
@@ -121,7 +123,7 @@ def test_low_score_chunks_are_not_given_to_llm(fake_pipeline):
 def test_llm_refusal_is_reported_as_not_answered(fake_pipeline):
     fake_pipeline["hits"] = [_hit(1, 0.5)]
     fake_pipeline["reply"] = "I don't know based on the documents."
-    result = rag.answer_question("Which port?", Settings())
+    result = rag.answer_question("Which port?", Settings(), owner_id=1)
     assert result.answered is False
     assert result.citations == []
     assert result.model == "fake-model"
@@ -130,22 +132,22 @@ def test_llm_refusal_is_reported_as_not_answered(fake_pipeline):
 def test_empty_llm_reply_is_treated_as_refusal(fake_pipeline):
     fake_pipeline["hits"] = [_hit(1, 0.5)]
     fake_pipeline["reply"] = ""
-    assert rag.answer_question("q", Settings()).answered is False
+    assert rag.answer_question("q", Settings(), owner_id=1).answered is False
 
 
 def test_citations_map_to_database_pages(fake_pipeline):
     fake_pipeline["hits"] = [_hit(2, 0.7, idx=4), _hit(3, 0.6, idx=9)]
     fake_pipeline["reply"] = "Cancel in state 0 [2]. Also [5]."
-    result = rag.answer_question("q", Settings())
+    result = rag.answer_question("q", Settings(), owner_id=1)
     assert result.answered is True
     assert [(c.source, c.hit.page_number, c.hit.chunk_index) for c in result.citations] == [(2, 3, 9)]
     assert result.invalid_citations == [5]
 
 
 def test_top_k_from_request_overrides_config(fake_pipeline):
-    rag.answer_question("q", Settings(ask_top_k=5), top_k=2)
+    rag.answer_question("q", Settings(ask_top_k=5), top_k=2, owner_id=1)
     assert fake_pipeline["top_k"] == 2
-    rag.answer_question("q", Settings(ask_top_k=5))
+    rag.answer_question("q", Settings(ask_top_k=5), owner_id=1)
     assert fake_pipeline["top_k"] == 5
 
 
@@ -163,6 +165,7 @@ def test_ask_endpoint_returns_answer_with_citations(client, fake_pipeline):
     assert len(body["citations"][0]["snippet"]) <= 200
     assert body["invalid_citations"] == []
     assert body["model"] == "fake-model"
+    assert fake_pipeline["owner_id"] == FAKE_USER.id  # retrieval is scoped to the caller
 
 
 def test_ask_endpoint_llm_down_returns_503(client, fake_pipeline):
@@ -247,6 +250,6 @@ def _services_up() -> bool:
 @pytest.mark.skipif(not _services_up(), reason="Needs Ollama, Postgres and at least one indexed document")
 def test_real_unrelated_question_is_refused():
     """Real pipeline: a question unrelated to any document must not be answered."""
-    result = rag.answer_question("What is the boiling point of mercury in Kelvin?", Settings())
+    result = rag.answer_question("What is the boiling point of mercury in Kelvin?", Settings(), owner_id=1)
     assert result.answered is False
     assert result.citations == []

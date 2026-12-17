@@ -93,12 +93,14 @@ def is_refusal(answer: str) -> bool:
     return REFUSAL.lower().rstrip(".") in answer.lower()
 
 
-def answer_question(question: str, settings: Settings, top_k: int | None = None) -> RagAnswer:
-    """Run the whole RAG pipeline for one question."""
+def answer_question(
+    question: str, settings: Settings, top_k: int | None = None, *, owner_id: int
+) -> RagAnswer:
+    """Run the whole RAG pipeline for one question, over `owner_id`'s documents only."""
     k = top_k or settings.ask_top_k
 
     # 1-2. Retrieval + filtering
-    hits = db.search_similar(settings, embed_query(question, settings), k)
+    hits = db.search_similar(settings, embed_query(question, settings), k, owner_id=owner_id)
     hits = [h for h in hits if h.score >= settings.ask_min_score]
     if not hits:
         return RagAnswer(question=question, answer=REFUSAL, answered=False)
