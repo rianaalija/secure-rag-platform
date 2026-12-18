@@ -15,6 +15,7 @@ Security choices (important from Week 1, because this is a "Secure RAG" project)
 from __future__ import annotations
 
 import re
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +39,7 @@ _DOCUMENT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # PDFs always start with these bytes: "%PDF-"
 PDF_MAGIC = b"%PDF-"
 CHUNK_SIZE = 1024 * 1024  # read 1 MB at a time
+MAX_FILENAME_CHARS = 200
 
 
 @dataclass
@@ -63,8 +65,28 @@ def _detect_mime(sample: bytes) -> str:
         return "application/pdf" if sample.startswith(PDF_MAGIC) else "application/octet-stream"
 
 
-async def validate_and_store(file: UploadFile, settings: Settings) -> StoredDocument:
+def sanitize_filename(name: str) -> str:
+    """Make a client-provided file name safe to store, log and display.
+
+    It never becomes a path on disk (we use our own id), but it ends up in the
+    database, in logs and later in a web page. We drop any folder part, control
+    and invisible characters (including the ones that reverse the text direction
+    to disguise an extension) and cap the length, keeping the extension.
+    """
+    base = re.split(r"[\\/]", name)[-1]
+    base = "".join(c for c in base if not unicodedata.category(c).startswith("C")).strip()
+    if len(base) > MAX_FILENAME_CHARS:
+        stem, dot, ext = base.rpartition(".")
+        suffix = dot + ext if stem and len(ext) <= 10 else ""
+        base = base[: MAX_FILENAME_CHARS - len(suffix)] + suffix
+    return base or "document.pdf"
+
+
+def validate_and_store(file: UploadFile, settings: Settings) -> StoredDocument:
     """Validate an UploadFile and, if it is a valid PDF, store it on disk.
+
+    Blocking file I/O, so this is a plain function: the endpoint calling it is a
+    plain `def` too, and FastAPI runs it in a worker thread.
 
     Raises domain exceptions (AppError) on problems; the centralized handler
     turns them into consistent HTTP responses.
@@ -74,7 +96,7 @@ async def validate_and_store(file: UploadFile, settings: Settings) -> StoredDocu
         raise InvalidFileTypeError("No file received.")
 
     # 2) Read the first block to check the magic bytes BEFORE storing anything.
-    first_chunk = await file.read(CHUNK_SIZE)
+    first_chunk = file.file.read(CHUNK_SIZE)
     if not first_chunk:
         raise EmptyFileError("The file is empty.")
 
@@ -101,22 +123,20 @@ async def validate_and_store(file: UploadFile, settings: Settings) -> StoredDocu
             while chunk:
                 total += len(chunk)
                 if total > settings.max_upload_size_bytes:
-                    out.close()
-                    dest_path.unlink(missing_ok=True)  # do not leave partial files
                     raise FileTooLargeError(
                         f"File too large. Limit: {settings.max_upload_size_mb} MB."
                     )
                 out.write(chunk)
-                chunk = await file.read(CHUNK_SIZE)
-    except FileTooLargeError:
-        raise
-    except OSError as exc:  # disk write error
+                chunk = file.file.read(CHUNK_SIZE)
+    except BaseException:
+        # Do not leave partial files. A disk error (OSError) is OUR problem, not
+        # a corrupted PDF: it becomes a logged, generic 500.
         dest_path.unlink(missing_ok=True)
-        raise CorruptedFileError(f"Unable to store the file: {exc}") from exc
+        raise
 
     return StoredDocument(
         document_id=document_id,
-        original_filename=file.filename,
+        original_filename=sanitize_filename(file.filename),
         size_bytes=total,
         content_type=detected_mime,
         path=dest_path,

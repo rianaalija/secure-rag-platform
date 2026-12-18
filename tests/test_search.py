@@ -28,19 +28,12 @@ pytest.importorskip("pgvector")
 pymupdf = pytest.importorskip("pymupdf")
 from app import db  # noqa: E402
 from app.main import app  # noqa: E402
-
-
-def _db_available() -> bool:
-    try:
-        db.connect(Settings(), vectors=False).close()
-        return True
-    except Exception:
-        return False
+from tests.conftest import DB_AVAILABLE  # noqa: E402
 
 
 pytestmark = [
     pytest.mark.skipif(not _EMBEDDINGS_OK, reason="Embedding backend unavailable"),
-    pytest.mark.skipif(not _db_available(), reason="Postgres/pgvector unavailable"),
+    pytest.mark.skipif(not DB_AVAILABLE, reason="Postgres/pgvector unavailable"),
 ]
 
 
@@ -76,24 +69,24 @@ def test_index_and_search(client, make_user):
     assert up.status_code == 201, up.text
     document_id = up.json()["document_id"]
 
-    # 2) Index (extraction -> chunk -> embeddings -> DB).
-    idx = client.post(f"/documents/{document_id}/index")
-    assert idx.status_code == 200, idx.text
-    assert idx.json()["chunks_indexed"] > 0
+    try:
+        # 2) Index (extraction -> chunk -> embeddings -> DB).
+        idx = client.post(f"/documents/{document_id}/index")
+        assert idx.status_code == 200, idx.text
+        assert idx.json()["chunks_indexed"] > 0
 
-    # 3) Semantic search with a question about cats, WITHOUT using the same words.
-    res = client.get("/search", params={"q": "which animals purr?", "top_k": 3})
-    assert res.status_code == 200, res.text
-    results = res.json()["results"]
-    assert results, "the search returned no results"
+        # 3) Semantic search with a question about cats, WITHOUT using the same words.
+        res = client.get("/search", params={"q": "which animals purr?", "top_k": 3})
+        assert res.status_code == 200, res.text
+        results = res.json()["results"]
+        assert results, "the search returned no results"
 
-    # The best result must come from the cats page (page 1).
-    assert results[0]["page_number"] == 1
-    # And the score (cosine similarity) must be a sensible number.
-    assert 0.0 < results[0]["score"] <= 1.0
-
-    # Cleanup: remove this document's chunks from the dev DB.
-    db.delete_document(Settings(), document_id)
+        # The best result must come from the cats page (page 1).
+        assert results[0]["page_number"] == 1
+        # And the score (cosine similarity) must be a sensible number.
+        assert 0.0 < results[0]["score"] <= 1.0
+    finally:
+        db.delete_document(Settings(), document_id)
 
 
 def test_upload_indexes_automatically(client, make_user):
@@ -109,8 +102,7 @@ def test_upload_indexes_automatically(client, make_user):
     try:
         assert up.json()["chunks_indexed"] > 0
 
-        # The document is already searchable. Other documents may be in the dev
-        # DB, so we look for a hit from this one instead of relying on rank 1.
+        # The document is already searchable.
         res = client.get("/search", params={"q": "which animals purr?", "top_k": 5})
         assert res.status_code == 200, res.text
         hits = [r for r in res.json()["results"] if r["document_id"] == document_id]

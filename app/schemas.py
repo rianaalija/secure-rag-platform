@@ -5,6 +5,8 @@ Defining explicit schemas serves two purposes:
 2. a stable contract towards the frontend / other services.
 """
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -96,7 +98,14 @@ class CitationOut(BaseModel):
 class AskResponse(BaseModel):
     question: str
     answer: str
-    answered: bool = Field(..., description="False when the documents do not contain the answer.")
+    answered: bool = Field(..., description="True only when status is 'answered'.")
+    status: Literal["answered", "unverified", "refused"] = Field(
+        ...,
+        description=(
+            "answered: cites at least one real source. unverified: the model answered "
+            "without citing any, do not trust it. refused: not in the documents."
+        ),
+    )
     citations: list[CitationOut]
     invalid_citations: list[int] = Field(
         ..., description="[n] markers in the answer that match no source (a warning sign)."
@@ -108,3 +117,8 @@ class AskResponse(BaseModel):
 class HealthResponse(BaseModel):
     status: str = "ok"
     environment: str
+
+
+class ReadinessResponse(BaseModel):
+    status: Literal["ok", "unavailable"]
+    database: Literal["ok", "unavailable"]

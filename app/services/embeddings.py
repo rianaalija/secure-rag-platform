@@ -26,11 +26,15 @@ Technical notes:
 
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 
 import numpy as np
 
 from app.config import Settings
+from app.errors import EmbeddingUnavailableError
+
+logger = logging.getLogger("secure_rag")
 
 SUPPORTED_BACKENDS = ("fastembed", "sentence-transformers")
 
@@ -51,6 +55,27 @@ def _load_sentence_transformers(model_name: str):
     return SentenceTransformer(model_name)
 
 
+def _load_model(settings: Settings):
+    """Load (or reuse) the configured model.
+
+    Loading can fail for reasons the client cannot fix: library not installed,
+    DLL blocked by the OS, model download failed. That is a clean 503 with the
+    cause in our log, not a generic 500.
+    """
+    backend = settings.embedding_backend
+    if backend not in SUPPORTED_BACKENDS:
+        raise ValueError(
+            f"Unknown EMBEDDING_BACKEND {backend!r}; use one of {SUPPORTED_BACKENDS}"
+        )
+    try:
+        if backend == "fastembed":
+            return _load_fastembed(settings.embedding_model_name, settings.embedding_cache_dir)
+        return _load_sentence_transformers(settings.embedding_model_name)
+    except Exception as exc:
+        logger.error("Cannot load the embedding model (backend %s)", backend, exc_info=exc)
+        raise EmbeddingUnavailableError("The embedding model is not available.") from exc
+
+
 def _normalize(vectors: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     norms[norms == 0] = 1.0  # avoid division by zero on an all-zero vector
@@ -63,16 +88,15 @@ def embed_texts(texts: list[str], settings: Settings) -> list[np.ndarray]:
     if not texts:
         return []
 
-    backend = settings.embedding_backend
-    if backend == "fastembed":
-        model = _load_fastembed(settings.embedding_model_name, settings.embedding_cache_dir)
-        matrix = np.array(list(model.embed(texts)), dtype=np.float32)
-    elif backend == "sentence-transformers":
-        model = _load_sentence_transformers(settings.embedding_model_name)
-        matrix = np.asarray(model.encode(texts, convert_to_numpy=True), dtype=np.float32)
+    model = _load_model(settings)
+    # Both libraries split the input into batches: only `batch` texts are in the
+    # model at once, whatever the size of the document.
+    batch = settings.embedding_batch_size
+    if settings.embedding_backend == "fastembed":
+        matrix = np.array(list(model.embed(texts, batch_size=batch)), dtype=np.float32)
     else:
-        raise ValueError(
-            f"Unknown EMBEDDING_BACKEND {backend!r}; use one of {SUPPORTED_BACKENDS}"
+        matrix = np.asarray(
+            model.encode(texts, batch_size=batch, convert_to_numpy=True), dtype=np.float32
         )
 
     if matrix.shape[1] != settings.embedding_dim:

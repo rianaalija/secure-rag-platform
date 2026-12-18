@@ -2,28 +2,65 @@
 
 We override Settings to use a temporary upload folder and a small size limit,
 so tests are fast, isolated and do not pollute the real `uploads/` folder.
+
+Database tests use their OWN database, `ragdb_test` (created here on the same
+server), never the development one. The variables are set before importing the
+app, because the app reads its settings at import time and at startup. They also
+win over a local `.env`.
 """
 
+import os
 import secrets
 from pathlib import Path
+
+TEST_DATABASE_URL = os.environ.get(
+    "TEST_DATABASE_URL", "postgresql://postgres:ragpass@localhost:5433/ragdb_test"
+)
+os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+os.environ["ENVIRONMENT"] = "test"
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app import db
-from app.auth import User, current_user, generate_api_key, hash_api_key
+from app.auth import User, current_user, generate_api_key, hash_api_key, ip_limiter
 from app.config import Settings, get_settings
+from app.errors import DatabaseUnavailableError
 from app.main import app
 from app.rate_limit import limiter
 
 FAKE_USER = User(id=1, username="test-user")
 
 
+def _prepare_test_database() -> bool:
+    """Create the test database and its schema. False if Postgres is not running."""
+    name = db.connection_params(TEST_DATABASE_URL)["database"]
+    assert name and name.replace("_", "").isalnum() and "test" in name, (
+        f"Refusing to run the tests on {name!r}: the name must contain 'test'"
+    )
+    admin = Settings(database_url=TEST_DATABASE_URL.rsplit("/", 1)[0] + "/postgres")
+    try:
+        conn = db.connect(admin, vectors=False)
+    except DatabaseUnavailableError:
+        return False
+    try:
+        if not conn.run("SELECT 1 FROM pg_database WHERE datname = :n", n=name):
+            conn.run(f"CREATE DATABASE {name}")  # identifiers cannot be parameters
+    finally:
+        conn.close()
+    db.init_schema(Settings())
+    return True
+
+
+DB_AVAILABLE = _prepare_test_database()
+
+
 @pytest.fixture(autouse=True)
 def _reset_rate_limiter():
-    """The limiter is global and all `client` tests share FAKE_USER: without a
-    reset, requests from one test would count against the next."""
+    """The limiters are global, all `client` tests share FAKE_USER and all have the
+    same IP: without a reset, requests from one test would count against the next."""
     limiter.reset()
+    ip_limiter.reset()
 
 
 @pytest.fixture
@@ -51,27 +88,27 @@ def client(settings: Settings) -> TestClient:
 
 
 @pytest.fixture
-def memory_documents(monkeypatch) -> set[str]:
-    """Keep document ownership rows in a set instead of Postgres.
+def memory_documents(monkeypatch) -> dict[str, int]:
+    """Keep document ownership rows in a dict instead of Postgres.
 
     Used by the tests that exercise upload / chunks without a database.
-    Returns the set of document ids currently "owned" by someone.
+    Returns {document_id: owner_id}. The owner is checked like the real query does.
     """
-    owned: set[str] = set()
-    monkeypatch.setattr(db, "insert_document", lambda s, doc, owner, name: owned.add(doc))
-    monkeypatch.setattr(db, "document_owned_by", lambda s, doc, owner: doc in owned)
-    monkeypatch.setattr(db, "delete_document", lambda s, doc: owned.discard(doc))
+    owned: dict[str, int] = {}
+    monkeypatch.setattr(db, "insert_document", lambda s, doc, owner, name: owned.update({doc: owner}))
+    monkeypatch.setattr(db, "document_owned_by", lambda s, doc, owner: owned.get(doc) == owner)
+    monkeypatch.setattr(db, "delete_document", lambda s, doc: owned.pop(doc, None))
     return owned
 
 
 @pytest.fixture
 def make_user():
-    """Factory for REAL users in the dev database (DB-backed tests only).
+    """Factory for REAL users in the test database (DB-backed tests only).
 
     Returns (User, plaintext_api_key). Everything the users own (documents,
     chunks) and the users themselves are deleted at teardown.
     """
-    real = Settings()
+    real = Settings()  # points to the test database, see the top of this file
     created: list[int] = []
 
     def _make(prefix: str = "test") -> tuple[User, str]:

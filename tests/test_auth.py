@@ -27,19 +27,12 @@ pymupdf = pytest.importorskip("pymupdf")
 from app import db  # noqa: E402
 from app.auth import hash_api_key  # noqa: E402
 from app.services import llm, rag  # noqa: E402
-
-
-def _db_available() -> bool:
-    try:
-        db.connect(Settings(), vectors=False).close()
-        return True
-    except Exception:
-        return False
+from tests.conftest import DB_AVAILABLE  # noqa: E402
 
 
 pytestmark = [
     pytest.mark.skipif(not _EMBEDDINGS_OK, reason="Embedding backend unavailable"),
-    pytest.mark.skipif(not _db_available(), reason="Postgres/pgvector unavailable"),
+    pytest.mark.skipif(not DB_AVAILABLE, reason="Postgres/pgvector unavailable"),
 ]
 
 PAGE_CATS = (

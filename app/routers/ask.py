@@ -31,7 +31,7 @@ SNIPPET_CHARS = 200
     responses={
         401: {"model": ErrorResponse, "description": "Missing or invalid API key"},
         429: {"model": ErrorResponse, "description": "Rate limit exceeded (see Retry-After)"},
-        503: {"model": ErrorResponse, "description": "The language model is unavailable"},
+        503: {"model": ErrorResponse, "description": "Language model, embedding model or database unavailable"},
     },
 )
 def ask(
@@ -44,6 +44,7 @@ def ask(
         question=result.question,
         answer=result.answer,
         answered=result.answered,
+        status=result.status,
         citations=[
             CitationOut(
                 source=c.source,

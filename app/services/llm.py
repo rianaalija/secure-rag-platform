@@ -16,7 +16,9 @@ Useful Ollama commands:
 
 from __future__ import annotations
 
+import logging
 import re
+import threading
 from dataclasses import dataclass
 
 import httpx
@@ -24,9 +26,34 @@ import httpx
 from app.config import Settings
 from app.errors import LLMUnavailableError
 
+logger = logging.getLogger("secure_rag")
+
 # Some models (e.g. Qwen3 "thinking" variants) write their reasoning between
-# <think> tags before the answer. We only want the answer.
-_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+# <think> tags before the answer. We only want the answer. `|$`: if the output
+# was cut off while still reasoning, the tag is never closed.
+_THINK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
+
+# One HTTP client for the whole process: it keeps the connection to Ollama open
+# between questions. httpx.Client can be used by many threads.
+_client: httpx.Client | None = None
+_client_lock = threading.Lock()
+
+
+def _get_client() -> httpx.Client:
+    global _client
+    with _client_lock:
+        if _client is None:
+            _client = httpx.Client()
+        return _client
+
+
+def close_client() -> None:
+    """Close the HTTP client (application shutdown). The next call reopens it."""
+    global _client
+    with _client_lock:
+        if _client is not None:
+            _client.close()
+            _client = None
 
 
 @dataclass
@@ -54,11 +81,12 @@ def chat(messages: list[dict[str, str]], settings: Settings) -> LLMReply:
         "options": {
             "temperature": settings.llm_temperature,
             "num_ctx": settings.llm_context_tokens,
+            "num_predict": settings.llm_max_output_tokens,
         },
     }
 
     try:
-        response = httpx.post(url, json=payload, timeout=settings.llm_timeout_s)
+        response = _get_client().post(url, json=payload, timeout=settings.llm_timeout_s)
     except httpx.ConnectError as exc:
         raise LLMUnavailableError(
             f"Cannot reach Ollama at {settings.ollama_base_url}. "
@@ -69,7 +97,8 @@ def chat(messages: list[dict[str, str]], settings: Settings) -> LLMReply:
             f"The model did not answer within {settings.llm_timeout_s:.0f} s."
         ) from exc
     except httpx.HTTPError as exc:
-        raise LLMUnavailableError(f"Error talking to Ollama: {exc}") from exc
+        logger.error("Error talking to Ollama", exc_info=exc)
+        raise LLMUnavailableError("Error talking to Ollama.") from exc
 
     if response.status_code == 404:
         raise LLMUnavailableError(
@@ -77,12 +106,17 @@ def chat(messages: list[dict[str, str]], settings: Settings) -> LLMReply:
             f"Download it with `ollama pull {settings.llm_model}`."
         )
     if response.status_code != 200:
-        raise LLMUnavailableError(
-            f"Ollama returned HTTP {response.status_code}: {response.text[:200]}"
-        )
+        logger.error("Ollama returned HTTP %s: %s", response.status_code, response.text[:500])
+        raise LLMUnavailableError(f"Ollama returned HTTP {response.status_code}.")
 
     data = response.json()
-    text = _THINK_RE.sub("", data.get("message", {}).get("content", "")).strip()
+    if data.get("done_reason") == "length":
+        logger.warning("Answer cut at LLM_MAX_OUTPUT_TOKENS=%d", settings.llm_max_output_tokens)
+    # Newer Ollama versions put the reasoning in a separate `message.thinking`
+    # field. We ignore it on purpose: if `content` is empty there is no answer, and
+    # the reasoning must not be shown as if it were one.
+    content = (data.get("message") or {}).get("content") or ""
+    text = _THINK_RE.sub("", content).strip()
     return LLMReply(
         text=text,
         model=data.get("model", settings.llm_model),

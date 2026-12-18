@@ -8,11 +8,15 @@ and fake pipeline).
 import threading
 
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 
+from app import db
+from app.auth import client_ip, hash_api_key
 from app.config import Settings, get_settings
 from app.main import app
-from app.rate_limit import WINDOW_SECONDS, SlidingWindowLimiter, limiter
+from app.limiter import WINDOW_SECONDS, SlidingWindowLimiter
+from app.rate_limit import limiter
 from tests.conftest import FAKE_USER
 from tests.test_rag import _hit, fake_pipeline  # noqa: F401  (fixture)
 
@@ -133,11 +137,12 @@ def test_health_is_never_limited(client, settings):
     assert all(client.get("/health").status_code == 200 for _ in range(5))
 
 
-def test_read_bucket_is_shared_and_separate_from_ask(client, settings, fake_pipeline):  # noqa: F811
-    settings.rate_limit_default_per_minute = 1
+def test_buckets_of_the_endpoints(client, settings, fake_pipeline):  # noqa: F811
+    settings.rate_limit_heavy_per_minute = 1
     fake_pipeline["reply"] = "x"
+    # /chunks parses the whole PDF: it draws from the "indexing" quota.
     assert client.get("/documents/not-valid/chunks").status_code == 400  # counted
-    assert client.get("/search", params={"q": "x"}).status_code == 429  # same bucket
+    assert client.post("/documents/not-valid/index").status_code == 429  # same bucket
     assert client.post("/ask", json={"question": "q"}).status_code == 200  # other bucket
 
 
@@ -151,7 +156,7 @@ def test_unauthenticated_gets_401_not_429_and_is_not_counted(settings):
                 res = c.post("/ask", json={"question": "q"})
                 assert res.status_code == 401
                 assert res.json()["error"] == "unauthorized"
-            # Nothing was recorded for anybody (not even a shared anonymous key).
+            # Nothing was recorded for any user (the IP is counted apart).
             assert limiter._hits == {}
     finally:
         app.dependency_overrides.clear()
@@ -160,3 +165,79 @@ def test_unauthenticated_gets_401_not_429_and_is_not_counted(settings):
 def test_limits_are_validated():
     with pytest.raises(ValueError):
         Settings(rate_limit_heavy_per_minute=0)
+
+
+# ------------------------------------------------------------ memory
+
+
+def test_inactive_users_are_forgotten(lim, clock):
+    for user in range(100):
+        lim.check(user, "ask", 5)
+    clock.now += WINDOW_SECONDS
+    lim.check("someone", "ask", 5)
+    assert list(lim._hits) == [("someone", "ask")]
+
+
+def test_retry_after_does_not_register_anything(lim):
+    assert lim.retry_after(1, "ask", 1) == 0
+    assert lim._hits == {}
+    lim.check(1, "ask", 1)
+    assert lim.retry_after(1, "ask", 1) > 0
+
+
+# ------------------------------------------------------------ failed logins, per IP
+
+
+@pytest.fixture
+def anonymous(settings, monkeypatch):
+    """Client with the REAL authentication over a fake users table; returns the
+    client and the list of key lookups that reached the "database"."""
+    lookups: list[str] = []
+    good = hash_api_key("good-key")
+
+    def lookup(_settings, key_hash):
+        lookups.append(key_hash)
+        return (1, "alice") if key_hash == good else None
+
+    monkeypatch.setattr(db, "get_user_by_key_hash", lookup)
+    settings.rate_limit_auth_failures_per_minute = 3
+    app.dependency_overrides[get_settings] = lambda: settings
+    with TestClient(app) as c:
+        yield c, lookups
+    app.dependency_overrides.clear()
+
+
+def _try(c, key=None):
+    # A malformed id: with a valid key the answer is 400, without touching the DB.
+    headers = {"X-API-Key": key} if key else {}
+    return c.get("/documents/not-valid/chunks", headers=headers)
+
+
+def test_repeated_wrong_keys_are_stopped_before_the_database(anonymous):
+    c, lookups = anonymous
+    assert [_try(c, f"bad-{i}").status_code for i in range(3)] == [401] * 3
+    res = _try(c, "bad-again")
+    assert res.status_code == 429
+    assert int(res.headers["Retry-After"]) >= 1
+    assert len(lookups) == 3  # the fourth request cost no query
+
+
+def test_successful_logins_do_not_count_as_failures(anonymous, settings):
+    c, _ = anonymous
+    settings.rate_limit_heavy_per_minute = 100
+    assert all(_try(c, "good-key").status_code == 400 for _ in range(10))
+    assert _try(c).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "host,expected",
+    [
+        ("203.0.113.7", "203.0.113.7"),
+        ("2001:db8:1:2:aaaa::1", "2001:db8:1:2::/64"),
+        ("2001:db8:1:2:bbbb::9", "2001:db8:1:2::/64"),  # same network, same counter
+        ("testclient", "testclient"),
+    ],
+)
+def test_client_ip(host, expected):
+    request = Request({"type": "http", "client": (host, 1234), "headers": []})
+    assert client_ip(request) == expected

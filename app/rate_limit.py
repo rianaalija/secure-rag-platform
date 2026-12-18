@@ -17,19 +17,15 @@ A timestamp is recorded ONLY when the request is allowed. If refused requests
 counted too, a client that keeps retrying would keep the window full and never
 get unblocked.
 
-Limits of this implementation: the state lives in the memory of ONE process.
-A restart forgets it, and N workers/replicas each keep their own counters, so
-the real limit becomes N times higher. Fixing that needs a shared store (Redis,
-Postgres). The limit is also per user: it does not cap the total load of all
-users together.
+The counters live in the memory of one process: see `app/limiter.py` for what
+that implies and how to replace it. The limit is also per user: it does not cap
+the total load of all users together. Failed logins are limited per IP address
+in `app/auth.py`, since they have no user.
 """
 
 from __future__ import annotations
 
-import math
-import threading
-import time
-from collections import defaultdict, deque
+import logging
 from collections.abc import Callable
 from typing import Annotated
 
@@ -38,48 +34,15 @@ from fastapi import Depends
 from app.auth import User, current_user
 from app.config import Settings, get_settings
 from app.errors import RateLimitedError
+from app.limiter import RateLimiter, SlidingWindowLimiter
+from app.logging_config import audit
 
-WINDOW_SECONDS = 60.0
-
-
-class SlidingWindowLimiter:
-    def __init__(self, clock: Callable[[], float] = time.monotonic):
-        # The clock is injectable so tests can move time without sleeping.
-        # monotonic: immune to the system clock being changed.
-        self._clock = clock
-        self._hits: defaultdict[tuple[int, str], deque[float]] = defaultdict(deque)
-        # Endpoints and dependencies are plain `def`, so FastAPI runs them in
-        # different worker threads. Without the lock, two threads could both
-        # see "limit - 1 used" and both be allowed.
-        self._lock = threading.Lock()
-
-    def check(self, user_id: int, bucket: str, limit: int) -> int:
-        """Register a request if allowed.
-
-        Returns 0 when allowed, otherwise the whole seconds to wait before the
-        oldest counted request leaves the window (at least 1).
-        """
-        with self._lock:
-            now = self._clock()
-            hits = self._hits[(user_id, bucket)]
-            while hits and hits[0] <= now - WINDOW_SECONDS:
-                hits.popleft()
-            if len(hits) >= limit:
-                return max(1, math.ceil(hits[0] + WINDOW_SECONDS - now))
-            hits.append(now)
-            return 0
-
-    def reset(self) -> None:
-        with self._lock:
-            self._hits.clear()
-
-
-limiter = SlidingWindowLimiter()
+limiter: RateLimiter = SlidingWindowLimiter()
 
 
 # Which setting caps each bucket. Buckets are shared on purpose: upload and
 # re-index both run the embedding model, so they draw from the same quota;
-# search and chunks are the light reads.
+# /search is the light read; chunks parses the whole PDF, so it is indexing work.
 _BUCKET_LIMIT_SETTING = {
     "ask": "rate_limit_heavy_per_minute",
     "indexing": "rate_limit_heavy_per_minute",
@@ -105,6 +68,7 @@ def rate_limit(bucket: str) -> Callable[..., None]:
         limit = getattr(settings, setting_name)
         retry_after = limiter.check(user.id, bucket, limit)
         if retry_after:
+            audit("rate_limited", level=logging.WARNING, user_id=user.id, bucket=bucket)
             raise RateLimitedError(
                 f"Too many requests: at most {limit} per minute. Retry in {retry_after}s.",
                 retry_after=retry_after,

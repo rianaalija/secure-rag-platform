@@ -6,6 +6,8 @@ Usage (after `docker compose up -d`):
 
 import sys
 
+from pg8000.native import DatabaseError
+
 from app import db
 from app.auth import generate_api_key, hash_api_key
 from app.config import get_settings
@@ -25,9 +27,8 @@ def main() -> int:
     key = generate_api_key()
     try:
         db.create_user(settings, username, hash_api_key(key))
-    except Exception as exc:
-        # pg8000 puts the SQLSTATE in the error dict, key "C".
-        if exc.args and isinstance(exc.args[0], dict) and exc.args[0].get("C") == UNIQUE_VIOLATION:
+    except DatabaseError as exc:
+        if db.sqlstate(exc) == UNIQUE_VIOLATION:
             print(f"User {username!r} already exists.")
             return 1
         raise

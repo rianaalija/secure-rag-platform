@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from app.errors import DocumentTooComplexError
 from app.services.extraction import ExtractedDocument
 
 
@@ -36,38 +37,43 @@ class Chunk:
 
 
 def _split_page(text: str, chunk_size: int, overlap: int) -> list[tuple[str, int, int]]:
-    """Split the text of ONE page into (text, start, end).
+    """Split the text of ONE page into (piece, start, end).
 
-    Sliding window with overlap; tries to cut on a space so it does not split
-    words in half.
+    Sliding window with overlap; tries to cut on whitespace so it does not split
+    words in half. The offsets refer to the ORIGINAL text, so that
+    `text[start:end] == piece` always holds.
     """
-    text = text.strip()
-    if not text:
-        return []
+    n = len(text)
+    # A cut too close to the start of the window would make the next window
+    # barely advance: "aaaaa" + a very long word used to give "aaaaa", "aaaa",
+    # "aaa"... So a cut must leave at least half of the normal step, otherwise we
+    # cut the long word at chunk_size.
+    min_step = max(1, (chunk_size - overlap) // 2)
 
     pieces: list[tuple[str, int, int]] = []
-    n = len(text)
-    start = 0
+    start = n - len(text.lstrip())
 
     while start < n:
         end = min(start + chunk_size, n)
 
-        # If we are not at the end of the text, move back to the last space:
-        # this avoids cutting a word. If there is no space in the window, cut hard.
         if end < n:
-            space = text.rfind(" ", start, end)
-            if space > start:
-                end = space
+            cut = end
+            while cut > start and not text[cut].isspace():
+                cut -= 1
+            if cut - overlap >= start + min_step:
+                end = cut
 
-        piece = text[start:end].strip()
+        window = text[start:end]
+        piece = window.strip()
         if piece:
-            pieces.append((piece, start, end))
+            piece_start = start + len(window) - len(window.lstrip())
+            pieces.append((piece, piece_start, piece_start + len(piece)))
 
         if end >= n:
             break
 
         # The next block starts a bit earlier, to create the overlap.
-        start = max(end - overlap, start + 1)
+        start = end - overlap
 
     return pieces
 
@@ -77,11 +83,13 @@ def chunk_document(
     extracted: ExtractedDocument,
     chunk_size: int,
     overlap: int,
+    max_chunks: int | None = None,
 ) -> list[Chunk]:
     """Turn an extracted document into a list of numbered Chunks.
 
     Defensive validation: overlap must be smaller than chunk_size, otherwise the
-    window would never advance (infinite loop).
+    window would never advance (infinite loop). Raises DocumentTooComplexError
+    when the document produces more than `max_chunks` chunks.
     """
     if chunk_size <= 0:
         raise ValueError("chunk_size must be greater than 0.")
@@ -92,6 +100,10 @@ def chunk_document(
     index = 0
     for page in extracted.pages:
         for piece, c_start, c_end in _split_page(page.text, chunk_size, overlap):
+            if max_chunks is not None and index >= max_chunks:
+                raise DocumentTooComplexError(
+                    f"The document produces too many text blocks. Limit: {max_chunks}."
+                )
             chunks.append(
                 Chunk(
                     document_id=document_id,

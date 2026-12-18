@@ -57,7 +57,7 @@ def test_upload_records_ownership(client, memory_documents):
     files = {"file": ("doc.pdf", io.BytesIO(MINIMAL_PDF), "application/pdf")}
     resp = client.post("/documents", files=files)
     assert resp.status_code == 201, resp.text
-    assert memory_documents == {resp.json()["document_id"]}
+    assert memory_documents == {resp.json()["document_id"]: FAKE_USER.id}
 
 
 def test_upload_rolls_back_file_on_indexing_domain_error(client, settings, monkeypatch, memory_documents):
@@ -71,7 +71,7 @@ def test_upload_rolls_back_file_on_indexing_domain_error(client, settings, monke
     assert resp.status_code == 422
     assert resp.json()["error"] == "corrupted_file"
     assert _stored_pdfs(settings) == []
-    assert memory_documents == set()  # the ownership row is gone too
+    assert memory_documents == {}  # the ownership row is gone too
 
 
 def test_upload_rolls_back_file_on_unexpected_error(settings, monkeypatch, memory_documents):
@@ -94,7 +94,7 @@ def test_upload_rolls_back_file_on_unexpected_error(settings, monkeypatch, memor
     assert resp.json()["error"] == "internal_error"
     assert "database unreachable" not in resp.text  # no internal details leaked
     assert _stored_pdfs(settings) == []
-    assert memory_documents == set()
+    assert memory_documents == {}
 
 
 def test_rejects_non_pdf(client):

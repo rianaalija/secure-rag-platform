@@ -29,13 +29,13 @@ router = APIRouter(tags=["search"])
         429: {"model": ErrorResponse, "description": "Rate limit exceeded (see Retry-After)"},
     },
 )
-async def search(
+def search(  # plain `def`: embedding and database work is blocking (see ask.py)
     user: Annotated[User, Depends(current_user)],
     settings: Annotated[Settings, Depends(get_settings)],
-    q: Annotated[str, Query(min_length=1, description="The question / text to search for.")],
+    q: Annotated[str, Query(min_length=1, max_length=1000, description="The question / text to search for.")],
     top_k: Annotated[int | None, Query(ge=1, le=50, description="How many results.")] = None,
 ) -> SearchResponse:
-    k = top_k or settings.search_top_k
+    k = settings.search_top_k if top_k is None else top_k
     query_vec = embed_query(q, settings)
     hits = db.search_similar(settings, query_vec, k, owner_id=user.id)
 

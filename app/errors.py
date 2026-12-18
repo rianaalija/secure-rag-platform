@@ -5,11 +5,15 @@ without worrying about HTTP. Here we translate them into consistent JSON
 responses. This keeps the business logic clean and the error format uniform.
 """
 
+import logging
+
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.schemas import ErrorResponse
+
+logger = logging.getLogger("secure_rag")
 
 
 class AppError(Exception):
@@ -79,6 +83,29 @@ class RateLimitedError(AppError):
         self.headers = {"Retry-After": str(retry_after)}
 
 
+class DocumentTooComplexError(AppError):
+    """A small file that expands into too many pages, characters or chunks
+    (a "PDF bomb"). The limits are in Settings."""
+
+    code = "document_too_complex"
+    http_status = 413  # Content Too Large
+
+
+class DatabaseUnavailableError(AppError):
+    """Postgres cannot be reached, or every pooled connection is busy."""
+
+    code = "database_unavailable"
+    http_status = status.HTTP_503_SERVICE_UNAVAILABLE
+
+
+class EmbeddingUnavailableError(AppError):
+    """The embedding model cannot be loaded (library missing or blocked,
+    download failed)."""
+
+    code = "embedding_unavailable"
+    http_status = status.HTTP_503_SERVICE_UNAVAILABLE
+
+
 class LLMUnavailableError(AppError):
     """The language model could not produce an answer (not running, missing
     model, timeout). 503 = a dependency of ours is temporarily unavailable."""
@@ -100,9 +127,14 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
         # E.g. the `file` field is missing entirely from the form.
+        # `loc` says WHICH field failed (e.g. "query.top_k"). We never echo
+        # e["input"]: it is whatever the client sent.
+        problems = (
+            f"{'.'.join(str(part) for part in e['loc'])}: {e['msg']}" for e in exc.errors()
+        )
         payload = ErrorResponse(
             error="validation_error",
-            detail="Invalid request: " + "; ".join(e["msg"] for e in exc.errors()),
+            detail="Invalid request: " + "; ".join(problems),
         )
         return JSONResponse(
             status_code=422,  # Unprocessable Content
@@ -110,9 +142,13 @@ def register_exception_handlers(app: FastAPI) -> None:
         )
 
     @app.exception_handler(Exception)
-    async def handle_unexpected(_: Request, exc: Exception) -> JSONResponse:
-        # Safety net: any unexpected error becomes a clean 500,
-        # without exposing the stack trace to the user.
+    async def handle_unexpected(request: Request, exc: Exception) -> JSONResponse:
+        # Safety net: any unexpected error becomes a clean 500, without exposing
+        # the stack trace to the user. The full traceback goes to OUR log:
+        # otherwise the error would be invisible to everybody.
+        logger.error(
+            "Unhandled error on %s %s", request.method, request.url.path, exc_info=exc
+        )
         payload = ErrorResponse(
             error="internal_error",
             detail="An internal error occurred. Please try again later.",

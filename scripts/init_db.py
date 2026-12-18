@@ -11,7 +11,9 @@ from app import db
 def main() -> None:
     settings = get_settings()
     db.init_schema(settings)
-    print(f"Schema ready on {settings.database_url}")
+    # Not the whole URL: it contains the password.
+    params = db.connection_params(settings.database_url)
+    print(f"Schema ready on {params['host']}:{params['port']}/{params['database']}")
 
 
 if __name__ == "__main__":
