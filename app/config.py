@@ -9,6 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -61,6 +62,12 @@ class Settings(BaseSettings):
     # Chunks scoring below this cosine similarity are not given to the LLM.
     # If none is left, /ask answers "I don't know" without calling the LLM.
     ask_min_score: float = 0.2
+
+    # Rate limits, requests per user per minute (Week 5, see app/rate_limit.py).
+    # "Heavy" = endpoints that run the LLM or the embedding model (/ask, upload,
+    # re-index); "default" = the lighter read endpoints (search, chunks).
+    rate_limit_heavy_per_minute: int = Field(default=10, ge=1)
+    rate_limit_default_per_minute: int = Field(default=60, ge=1)
 
     # Whitelist of allowed types. We do not trust the file extension:
     # we check both the declared content-type and the real "magic bytes".

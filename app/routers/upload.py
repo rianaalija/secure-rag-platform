@@ -10,6 +10,7 @@ from app import db
 from app.auth import User, current_user
 from app.config import Settings, get_settings
 from app.errors import DocumentNotFoundError
+from app.rate_limit import rate_limit
 from app.schemas import (
     ChunkingResponse,
     ChunkOut,
@@ -43,11 +44,13 @@ async def _require_owned(document_id: str, user: User, settings: Settings) -> No
     response_model=UploadResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Upload a PDF document and index it",
+    dependencies=[Depends(rate_limit("indexing"))],
     responses={
         401: {"model": ErrorResponse, "description": "Missing or invalid API key"},
         413: {"model": ErrorResponse, "description": "File too large"},
         415: {"model": ErrorResponse, "description": "Unsupported file type"},
         422: {"model": ErrorResponse, "description": "Empty, corrupted or unreadable PDF"},
+        429: {"model": ErrorResponse, "description": "Rate limit exceeded (see Retry-After)"},
         500: {"model": ErrorResponse, "description": "Indexing failed (database or embeddings)"},
     },
 )
@@ -99,11 +102,13 @@ async def upload_document(
     "/{document_id}/chunks",
     response_model=ChunkingResponse,
     summary="Extract a document's text and split it into chunks",
+    dependencies=[Depends(rate_limit("read"))],
     responses={
         400: {"model": ErrorResponse, "description": "Invalid document_id"},
         401: {"model": ErrorResponse, "description": "Missing or invalid API key"},
         404: {"model": ErrorResponse, "description": "Document not found (or not yours)"},
         422: {"model": ErrorResponse, "description": "Corrupted or unreadable PDF"},
+        429: {"model": ErrorResponse, "description": "Rate limit exceeded (see Retry-After)"},
     },
 )
 async def get_document_chunks(
@@ -149,11 +154,13 @@ async def get_document_chunks(
     "/{document_id}/index",
     response_model=IndexResponse,
     summary="Re-index a document: extract, split, compute embeddings and store in the DB",
+    dependencies=[Depends(rate_limit("indexing"))],
     responses={
         400: {"model": ErrorResponse, "description": "Invalid document_id"},
         401: {"model": ErrorResponse, "description": "Missing or invalid API key"},
         404: {"model": ErrorResponse, "description": "Document not found (or not yours)"},
         422: {"model": ErrorResponse, "description": "Corrupted or unreadable PDF"},
+        429: {"model": ErrorResponse, "description": "Rate limit exceeded (see Retry-After)"},
     },
 )
 async def index_document(

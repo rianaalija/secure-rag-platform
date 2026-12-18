@@ -14,7 +14,8 @@ from fastapi import APIRouter, Depends
 
 from app.auth import User, current_user
 from app.config import Settings, get_settings
-from app.schemas import AskRequest, AskResponse, CitationOut
+from app.rate_limit import rate_limit
+from app.schemas import AskRequest, AskResponse, CitationOut, ErrorResponse
 from app.services.rag import answer_question
 
 router = APIRouter(tags=["ask"])
@@ -26,6 +27,12 @@ SNIPPET_CHARS = 200
     "/ask",
     response_model=AskResponse,
     summary="Answer a question from the indexed documents, with page citations",
+    dependencies=[Depends(rate_limit("ask"))],
+    responses={
+        401: {"model": ErrorResponse, "description": "Missing or invalid API key"},
+        429: {"model": ErrorResponse, "description": "Rate limit exceeded (see Retry-After)"},
+        503: {"model": ErrorResponse, "description": "The language model is unavailable"},
+    },
 )
 def ask(
     body: AskRequest,

@@ -14,8 +14,16 @@ from app import db
 from app.auth import User, current_user, generate_api_key, hash_api_key
 from app.config import Settings, get_settings
 from app.main import app
+from app.rate_limit import limiter
 
 FAKE_USER = User(id=1, username="test-user")
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter():
+    """The limiter is global and all `client` tests share FAKE_USER: without a
+    reset, requests from one test would count against the next."""
+    limiter.reset()
 
 
 @pytest.fixture

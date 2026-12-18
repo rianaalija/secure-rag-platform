@@ -21,6 +21,8 @@ class AppError(Exception):
 
     code: str = "app_error"
     http_status: int = status.HTTP_400_BAD_REQUEST
+    # Optional extra HTTP headers for the response (e.g. Retry-After).
+    headers: dict[str, str] | None = None
 
     def __init__(self, detail: str):
         self.detail = detail
@@ -65,6 +67,18 @@ class AuthenticationError(AppError):
     http_status = status.HTTP_401_UNAUTHORIZED
 
 
+class RateLimitedError(AppError):
+    """The user exceeded their per-minute quota. `Retry-After` tells a
+    well-behaved client how many seconds to wait."""
+
+    code = "rate_limited"
+    http_status = status.HTTP_429_TOO_MANY_REQUESTS
+
+    def __init__(self, detail: str, retry_after: int):
+        super().__init__(detail)
+        self.headers = {"Retry-After": str(retry_after)}
+
+
 class LLMUnavailableError(AppError):
     """The language model could not produce an answer (not running, missing
     model, timeout). 503 = a dependency of ours is temporarily unavailable."""
@@ -79,7 +93,9 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)
     async def handle_app_error(_: Request, exc: AppError) -> JSONResponse:
         payload = ErrorResponse(error=exc.code, detail=exc.detail)
-        return JSONResponse(status_code=exc.http_status, content=payload.model_dump())
+        return JSONResponse(
+            status_code=exc.http_status, content=payload.model_dump(), headers=exc.headers
+        )
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:

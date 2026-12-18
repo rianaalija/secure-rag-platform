@@ -11,7 +11,8 @@ from fastapi import APIRouter, Depends, Query
 
 from app.auth import User, current_user
 from app.config import Settings, get_settings
-from app.schemas import SearchHitOut, SearchResponse
+from app.rate_limit import rate_limit
+from app.schemas import ErrorResponse, SearchHitOut, SearchResponse
 from app.services.embeddings import embed_query
 from app import db
 
@@ -22,6 +23,11 @@ router = APIRouter(tags=["search"])
     "/search",
     response_model=SearchResponse,
     summary="Semantic search over the indexed chunks",
+    dependencies=[Depends(rate_limit("read"))],
+    responses={
+        401: {"model": ErrorResponse, "description": "Missing or invalid API key"},
+        429: {"model": ErrorResponse, "description": "Rate limit exceeded (see Retry-After)"},
+    },
 )
 async def search(
     user: Annotated[User, Depends(current_user)],

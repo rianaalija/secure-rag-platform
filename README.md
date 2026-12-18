@@ -6,13 +6,14 @@ day one (hence *Secure* RAG).
 
 **Status:** Weeks 1–4 complete and tested (upload, chunking, embeddings,
 semantic search over Postgres/pgvector, and question answering with a local LLM
-and verified page citations). Week 5, AI security, is in progress (steps 1-2 done:
-upload indexes automatically; API-key authentication with per-user documents).
+and verified page citations). Week 5, AI security, is in progress (steps 1-3 done:
+upload indexes automatically; API-key authentication with per-user documents;
+per-user rate limiting).
 
 > Roadmap: upload & API (Week 1), text extraction & chunking (Week 2),
 > embeddings + pgvector (Week 3), RAG pipeline (Week 4), then:
 > - **Week 5, AI security:** auto-indexing upload (done), API-key
->   authentication with per-user documents (done), rate limiting on `/ask` (429),
+>   authentication with per-user documents (done), per-user rate limiting (429, done),
 >   prompt-injection attack set + defences (indexing-time scan, output check,
 >   stricter prompt), PII masking in answers and logs, security tests with
 >   mutation checks.
@@ -58,6 +59,7 @@ secure-rag-platform/
 │   ├── config.py          # typed configuration (environment variables)
 │   ├── schemas.py         # Pydantic response models
 │   ├── auth.py            # API-key authentication: `current_user` dependency (Week 5)
+│   ├── rate_limit.py      # per-user sliding-window rate limiter (Week 5)
 │   ├── errors.py          # domain exceptions + centralized handlers
 │   ├── db.py              # Postgres/pgvector: schema, insert, search (Week 3)
 │   ├── routers/
@@ -81,6 +83,7 @@ secure-rag-platform/
 │   ├── test_embeddings.py # unit tests for the embedding service
 │   ├── test_processing.py # end-to-end: from upload to chunks
 │   ├── test_auth.py       # API keys, 401s, per-user isolation (requires DB)
+│   ├── test_rate_limit.py # limiter algorithm (fake clock), concurrency, 429s
 │   ├── test_search.py     # end-to-end: indexing + search (requires DB)
 │   └── test_rag.py        # RAG pipeline, citations, LLM client, /ask
 ├── uploads/               # uploaded files (git-ignored)
@@ -271,8 +274,36 @@ Design notes:
   applied afterwards, so with many users a query can return fewer than `top_k`
   results.
 
+## Rate limiting (Week 5, step 3)
+
+Each user (by API key, not by IP) can make a limited number of requests per
+minute. Beyond that the API answers `429 {"error": "rate_limited"}` with a
+`Retry-After` header (seconds to wait). Unauthenticated requests get `401`
+first and are never counted. `/health` is not limited.
+
+| Bucket | Endpoints | Setting (default per minute) |
+|---|---|---|
+| `ask` | `POST /ask` | `RATE_LIMIT_HEAVY_PER_MINUTE` (10) |
+| `indexing` | `POST /documents`, `POST /documents/{id}/index` (shared) | `RATE_LIMIT_HEAVY_PER_MINUTE` (10) |
+| `read` | `GET /search`, `GET /documents/{id}/chunks` (shared) | `RATE_LIMIT_DEFAULT_PER_MINUTE` (60) |
+
+Design notes:
+- **sliding window**, not fixed window: a fixed counter allows a double burst
+  across the minute boundary; the sliding log always looks at the last 60 s;
+- only **allowed** requests are recorded, so a client that keeps retrying while
+  blocked is unblocked on schedule;
+- the check is a dependency, so a refused request is rejected **before** any
+  embedding, LLM or upload work.
+
+Known limitations:
+- the counters live in the memory of one process: a restart resets them, and
+  with N workers or replicas the real limit is N times higher (the real fix is
+  a shared store such as Redis or Postgres);
+- the limit is per user: it does not cap the total load of all users together.
+
 ## Next step (Week 5, in progress)
 
-Steps 1-2 are done: uploads are indexed automatically and every endpoint
-(except `/health`) needs an API key. Still to do: rate limiting, prompt injection hidden
-inside documents, and protection of sensitive data in answers and logs.
+Steps 1-3 are done: uploads are indexed automatically, every endpoint (except
+`/health`) needs an API key, and each user is rate limited. Still to do: prompt
+injection hidden inside documents, and protection of sensitive data in answers
+and logs.
