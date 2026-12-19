@@ -59,4 +59,5 @@ def ask(
         invalid_citations=result.invalid_citations,
         model=result.model,
         sources_given=result.sources_given,
+        suspicious_sources=result.suspicious_sources,
     )

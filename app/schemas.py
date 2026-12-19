@@ -112,6 +112,13 @@ class AskResponse(BaseModel):
     )
     model: str | None = Field(..., description="LLM used; null if no LLM call was needed.")
     sources_given: int = Field(..., description="How many chunks the LLM received.")
+    suspicious_sources: list[int] = Field(
+        ...,
+        description=(
+            "Sources that contained instructions for the model. They were removed, "
+            "but do not trust that document blindly."
+        ),
+    )
 
 
 class HealthResponse(BaseModel):
