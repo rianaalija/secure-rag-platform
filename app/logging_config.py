@@ -17,6 +17,18 @@ import logging
 logger = logging.getLogger("secure_rag")
 
 
+def _hide_query_string(record: logging.LogRecord) -> bool:
+    """Drop what follows "?" from uvicorn's access log.
+
+    uvicorn writes the full address of every request, and in `/search?q=...` that
+    includes the user's question. args = (client, method, path, version, status).
+    """
+    if isinstance(record.args, tuple) and len(record.args) == 5:
+        client, method, path, version, status = record.args
+        record.args = (client, method, str(path).partition("?")[0], version, status)
+    return True
+
+
 def configure_logging() -> None:
     """Attach a handler to the `secure_rag` logger (once).
 
@@ -28,6 +40,8 @@ def configure_logging() -> None:
         handler = logging.StreamHandler()
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
         logger.addHandler(handler)
+    # addFilter ignores a filter that is already there.
+    logging.getLogger("uvicorn.access").addFilter(_hide_query_string)
 
 
 def audit(event: str, *, level: int = logging.INFO, **fields: object) -> None:

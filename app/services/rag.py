@@ -5,7 +5,8 @@ Pipeline for one question:
 2. filtering  - drop chunks below `ask_min_score`; if nothing is left, answer
                 "I don't know" WITHOUT calling the LLM (cheap and safe);
                 sentences that look like instructions to the model are removed
-                from the chunks (see injection.py);
+                from the chunks (see injection.py), and sensitive data is
+                hidden (see pii.py);
 3. prompting  - give the LLM the question plus the chunks as numbered sources
                 [1]..[n], with strict rules: use only the sources, cite them,
                 refuse when the answer is not there;
@@ -35,6 +36,7 @@ from app.logging_config import audit
 from app.services import llm
 from app.services.embeddings import embed_query
 from app.services.injection import remove_injections
+from app.services.pii import mask_pii
 
 logger = logging.getLogger("secure_rag")
 
@@ -198,7 +200,8 @@ def answer_question(
     hits = [h for h in hits if h.score >= settings.ask_min_score]
     if not hits:
         return RagAnswer(question=question, answer=REFUSAL, status="refused")
-    cleaned = [remove_injections(h.text) for h in hits]
+    # Before the model reads them: it cannot reveal what it never saw.
+    cleaned = [remove_injections(mask_pii(h.text, settings)) for h in hits]
     hits = [replace(h, text=text) for h, (text, _) in zip(hits, cleaned)]
     hits = fit_context(question, hits, settings)
     suspicious = [i for i, (_, found) in enumerate(cleaned[: len(hits)], start=1) if found]

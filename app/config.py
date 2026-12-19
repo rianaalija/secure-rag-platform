@@ -91,6 +91,9 @@ class Settings(BaseSettings):
     # status="unverified" and answered=false. With this flag its text is also
     # replaced by the refusal (fail closed).
     ask_fail_closed: bool = False
+    # IBANs, cards and tax codes are always hidden from the results. With this
+    # flag, emails and phone numbers are too.
+    pii_mask_contacts: bool = False
 
     # Rate limits, requests per user per minute (Week 5, see app/rate_limit.py).
     # "Heavy" = endpoints that run the LLM or the embedding model (/ask, upload,

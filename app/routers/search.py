@@ -14,6 +14,7 @@ from app.config import Settings, get_settings
 from app.rate_limit import rate_limit
 from app.schemas import ErrorResponse, SearchHitOut, SearchResponse
 from app.services.embeddings import embed_query
+from app.services.pii import mask_pii
 from app import db
 
 router = APIRouter(tags=["search"])
@@ -46,7 +47,7 @@ def search(  # plain `def`: embedding and database work is blocking (see ask.py)
                 document_id=h.document_id,
                 chunk_index=h.chunk_index,
                 page_number=h.page_number,
-                text=h.text,
+                text=mask_pii(h.text, settings),
                 score=h.score,
             )
             for h in hits

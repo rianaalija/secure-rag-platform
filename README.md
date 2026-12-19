@@ -4,20 +4,17 @@ A FastAPI backend for a secure Retrieval-Augmented Generation (RAG) system over
 PDF documents. It is built incrementally; security is a first-class concern from
 day one (hence *Secure* RAG).
 
-**Status:** Weeks 1–4 complete and tested (upload, chunking, embeddings,
-semantic search over Postgres/pgvector, and question answering with a local LLM
-and verified page citations). Week 5, AI security, is in progress (steps 1-4 done:
-upload indexes automatically; API-key authentication with per-user documents;
-per-user rate limiting; prompt-injection defences), plus a hardening pass over the
-whole code base.
+**Status:** Weeks 1–5 complete and tested: upload, chunking, embeddings, semantic
+search over Postgres/pgvector, question answering with a local LLM and verified page
+citations, and AI security (API keys with per-user documents, rate limiting,
+prompt-injection defences, sensitive data hidden in results and logs).
+Next: Week 6, evaluation.
 
 > Roadmap: upload & API (Week 1), text extraction & chunking (Week 2),
 > embeddings + pgvector (Week 3), RAG pipeline (Week 4), then:
-> - **Week 5, AI security:** auto-indexing upload (done), API-key
->   authentication with per-user documents (done), per-user rate limiting (429, done),
->   prompt-injection attack set + defences (indexing-time scan, output check,
->   stricter prompt), PII masking in answers and logs, security tests with
->   mutation checks.
+> - **Week 5, AI security (done):** auto-indexing upload, API-key authentication
+>   with per-user documents, per-user rate limiting, prompt-injection defences,
+>   sensitive data.
 > - **Week 6, evaluation:** a question set with expected answers.
 > - **Week 7, Docker/production + user flow:** store the original filename in
 >   the DB, `GET /documents`, `PATCH /documents/{id}` rename,
@@ -78,6 +75,7 @@ secure-rag-platform/
 │       ├── embeddings.py  # embeddings, fastembed or sentence-transformers (Week 3)
 │       ├── injection.py   # removes instructions hidden in documents (Week 5)
 │       ├── llm.py         # Ollama client (Week 4)
+│       ├── pii.py         # hides IBANs, cards, tax codes, contacts (Week 5)
 │       └── rag.py         # retrieval -> prompt -> answer -> citation check (Week 4)
 ├── scripts/
 │   ├── init_db.py         # create the DB schema manually
@@ -94,6 +92,7 @@ secure-rag-platform/
 │   ├── test_rate_limit.py # limiter algorithm (fake clock), concurrency, 429s, per-IP
 │   ├── test_database.py   # pool, transactions, races, multi-tenant search (requires DB)
 │   ├── test_injection.py  # instructions hidden in documents
+│   ├── test_pii.py        # sensitive data in results and logs
 │   ├── test_limits.py     # PDF bombs, file names, settings validation
 │   ├── test_observability.py # logs, errors, health, event loop not blocked
 │   ├── test_search.py     # end-to-end: indexing + search (requires DB)
@@ -344,7 +343,8 @@ Known limitations:
 - **Prompt structure**: sources and question are wrapped in tags, and any such tag
   written inside them is neutralized, so a document cannot fake a source.
 - **Logs**: failed logins, refused requests, uploads and database errors are one
-  JSON object per line. Never keys, questions, file names or document text.
+  JSON object per line. Never keys, questions, file names or document text
+  (uvicorn's access log is filtered too: `/search?q=...` would contain the question).
 - **Settings** are validated at startup. `ENVIRONMENT=production` refuses the
   development database password.
 - **Event loop**: endpoints doing blocking work are plain `def`, so FastAPI runs
@@ -392,6 +392,28 @@ that still works is in Spanish, and a determined attacker can reword. The sets a
 small and written by the same author as the filter. Plain **false facts** ("the library
 closes at 3:33") are not detectable this way: the citation lets the user check them.
 
-## Next step (Week 5, in progress)
+## Sensitive data (Week 5, step 5)
 
-Steps 1-4 are done. Still to do: protection of sensitive data in answers and logs.
+| Data | Hidden |
+|---|---|
+| IBANs, payment cards, Italian tax codes | always |
+| Emails, phone numbers | only with `PII_MASK_CONTACTS=true` ("What is the teacher's email?" is a normal question) |
+
+- The first group has **check digits**, which are verified: a long number that merely
+  looks like an IBAN is left alone. No false alarm on 232 chunks of real PDFs.
+- `/ask` hides the data **before** the model reads the sources: it cannot reveal what
+  it never saw, whatever the question asks. `/search` and `/chunks` hide it in the
+  text they return (so there `char_start`/`char_end` refer to the original page).
+
+Limits:
+- only the results are cleaned: the PDF on disk and the text in the database are not,
+  so protect those (disk encryption, backups) as sensitive;
+- names, addresses, health data and other countries' ID numbers are not recognized;
+- when the answer IS a hidden value, the model usually says "I don't know": the user
+  is not told that the value exists but is hidden.
+
+## Next step
+
+Week 6, evaluation: a question set with expected answers, to measure retrieval,
+refusals and citations. Already known weak points: Italian or German questions on
+English documents, and refusals on questions close to the topic.

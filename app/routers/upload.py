@@ -24,6 +24,7 @@ from app.schemas import (
     UploadResponse,
 )
 from app.services.indexing import index_stored_document, load_chunks
+from app.services.pii import mask_pii
 from app.services.storage import validate_and_store, validate_document_id
 
 logger = logging.getLogger("secure_rag")
@@ -146,7 +147,7 @@ def get_document_chunks(
         chunks=[
             ChunkOut(
                 index=c.index,
-                text=c.text,
+                text=mask_pii(c.text, settings),
                 page_number=c.page_number,
                 char_start=c.char_start,
                 char_end=c.char_end,
