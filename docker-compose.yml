@@ -17,7 +17,7 @@ services:
       POSTGRES_PASSWORD: ragpass   # local dev only; use a secret in production
       POSTGRES_DB: ragdb
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"   # this computer only: without the address, the whole network can connect
     volumes:
       - rag_pgdata:/var/lib/postgresql/data
     healthcheck:
