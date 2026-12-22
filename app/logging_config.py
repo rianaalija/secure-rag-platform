@@ -1,6 +1,7 @@
 """Logging setup and structured audit events.
 
-Security events (401, 429, uploads, database problems) are written as one JSON
+Security events (401, 429, database problems) and who used which document (upload,
+re-index, read, search, question, new user) are written as one JSON
 object per line, so they can be filtered by field. `json.dumps` also escapes
 newlines, so a value chosen by a client (e.g. a file name) cannot forge a fake
 log line.

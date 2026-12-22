@@ -137,6 +137,7 @@ def get_document_chunks(
     """
     _require_owned(document_id, user, settings)
     extracted, chunks = load_chunks(document_id, settings)
+    audit("document_read", user_id=user.id, document_id=document_id)
 
     return ChunkingResponse(
         document_id=document_id,
@@ -184,6 +185,7 @@ def index_document(
     """
     _require_owned(document_id, user, settings)
     count = index_stored_document(document_id, settings)
+    audit("reindex", user_id=user.id, document_id=document_id, chunks=count)
 
     return IndexResponse(
         document_id=document_id,

@@ -62,6 +62,40 @@ def test_ordinary_numbers_are_untouched(text):
     assert _mask(text, contacts=True) == text
 
 
+@pytest.mark.parametrize("sep", [".", "  ", " . ", "/", "\u2011", "\u2013", "\u00a0", "\u200b", "\n"])
+@pytest.mark.parametrize(
+    "groups,label",
+    [
+        (IBAN.split(), "(IBAN hidden)"),
+        (["4111", "1111", "1111", "1111"], "(card number hidden)"),
+        (["3782", "822463", "10005"], "(card number hidden)"),
+        (["RSS", "MRA", "85T10", "A562S"], "(tax code hidden)"),
+    ],
+)
+def test_unusual_separators_do_not_reveal_a_code(sep, groups, label):
+    assert _mask(f"Pay to {sep.join(groups)} now") == f"Pay to {label} now"
+
+
+def test_look_alike_characters_do_not_reveal_a_code():
+    fullwidth = "".join(chr(ord(c) + 0xFEE0) for c in "DE89370400440532013000")
+    assert _mask(f"Pay \u201c{fullwidth}\u201d now") == "Pay \u201c(IBAN hidden)\u201d now"
+    assert _mask("DE89 3704\u00ad 0044 0532 0130 00") == "(IBAN hidden)"  # soft hyphen
+
+
+@pytest.mark.parametrize("text", ["Caf\u00e9 \ufb01ne \u2460 \u00df \uff21\u200b x\u00b2", "RSSMRA85T10A56\u01302S \u0130\u0131\u017f"])
+def test_text_around_is_returned_exactly_as_it_was(text):
+    """The simplified copy is only for searching: it must never be returned."""
+    assert _mask(text) == text
+    assert _mask(f"{text} {IBAN} {text}") == f"{text} (IBAN hidden) {text}"
+
+
+def test_tables_of_numbers_are_untouched():
+    """A card has one check digit: 1 random number in 10 passes it, so loose
+    separators are accepted only between the usual groups."""
+    for text in ("4.1 1.1 1.1 1.1 1.1 1.1 1.1 1.1", "41.11 11.11 11.11 11.11"):
+        assert _mask(text) == text
+
+
 def test_contacts_are_hidden_only_on_request():
     text = "Write to anna.rossi+uni@mail.example.org or call +49 7121 271-0000 or 0721 123 4567."
     assert _mask(text) == text

@@ -95,6 +95,7 @@ class RagAnswer:
     invalid_citations: list[int] = field(default_factory=list)  # [n] with no source
     model: str | None = None  # None when the LLM was not called
     sources_given: int = 0  # how many chunks the LLM received
+    documents_given: list[str] = field(default_factory=list)  # ids they come from
     # Sources [n] that contained instructions for the model (removed before use).
     suspicious_sources: list[int] = field(default_factory=list)
 
@@ -214,6 +215,8 @@ def answer_question(
             page=hits[i - 1].page_number,
         )
 
+    documents = sorted({h.document_id for h in hits})
+
     # 3-4. Prompt + generation
     reply = llm.chat(build_messages(question, hits), settings)
     text = _IMAGE_RE.sub("", reply.text).strip()
@@ -226,6 +229,7 @@ def answer_question(
             status="refused",
             model=reply.model,
             sources_given=len(hits),
+            documents_given=documents,
             suspicious_sources=suspicious,
         )
 
@@ -242,5 +246,6 @@ def answer_question(
         invalid_citations=invalid,
         model=reply.model,
         sources_given=len(hits),
+        documents_given=documents,
         suspicious_sources=suspicious,
     )

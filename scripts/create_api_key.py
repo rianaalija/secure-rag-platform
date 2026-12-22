@@ -11,6 +11,7 @@ from pg8000.native import DatabaseError
 from app import db
 from app.auth import generate_api_key, hash_api_key
 from app.config import get_settings
+from app.logging_config import audit, configure_logging
 
 UNIQUE_VIOLATION = "23505"
 
@@ -21,17 +22,19 @@ def main() -> int:
         return 2
     username = sys.argv[1].strip()
 
+    configure_logging()
     settings = get_settings()
     db.init_schema(settings)
 
     key = generate_api_key()
     try:
-        db.create_user(settings, username, hash_api_key(key))
+        user_id = db.create_user(settings, username, hash_api_key(key))
     except DatabaseError as exc:
         if db.sqlstate(exc) == UNIQUE_VIOLATION:
             print(f"User {username!r} already exists.")
             return 1
         raise
+    audit("user_created", user_id=user_id)
 
     print(f"User {username!r} created.")
     print(f"API key: {key}")

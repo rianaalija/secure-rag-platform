@@ -11,7 +11,8 @@ never saw, whatever the question or a hidden instruction asks for.
   the teacher's email?" is a normal question, and contacts are often public.
 
 Limits: the PDF on disk and the text in the database are NOT changed. Names,
-addresses, health data or other countries' ID numbers are not recognized. A code
+addresses, health data or other countries' ID numbers are not recognized, nor is a
+code written in words or with other text in the middle. A code
 cut in two by the end of a chunk fails its check digit and stays visible (the
 overlap normally keeps it whole in the next chunk, where it is hidden).
 """
@@ -19,8 +20,16 @@ overlap normally keeps it whole in the next chunk, where it is hidden).
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections.abc import Sequence
 
 from app.config import Settings
+
+# The patterns below are searched in a simplified, uppercase copy of the text (see
+# `_simplify`), where every invisible character has become this one.
+_INVISIBLE = "\u200b"
+# What may stand between two characters of a code: "DE89.3704", "DE89 - 3704".
+_SEP = rf"[\s.\-/\u2010-\u2015{_INVISIBLE}]{{0,3}}"
 
 # Total IBAN length for each country: without it we could not tell where the code
 # ends and the next word begins ("... 0123 456 Bank").
@@ -33,16 +42,23 @@ _IBAN_LENGTHS = {
 }  # fmt: skip
 _IBAN_RE = re.compile(
     r"(?<!\w)(?:"
-    + "|".join(rf"{cc}\d\d(?:[\s-]?[A-Z0-9]){{{n - 4}}}" for cc, n in _IBAN_LENGTHS.items())
-    + r")(?!\w)",
-    re.IGNORECASE,
+    + "|".join(rf"{_SEP.join(cc)}(?:{_SEP}\d){{2}}(?:{_SEP}[A-Z0-9]){{{n - 4}}}" for cc, n in _IBAN_LENGTHS.items())
+    + r")(?!\w)"
 )
-# Visa and Mastercard (16 digits), American Express (15).
-_CARD_RE = re.compile(r"(?<!\w)(?:(?:4\d|5[1-5]|2[2-7])(?:[\s-]?\d){14}|3[47](?:[\s-]?\d){13})(?!\w)")
+# Visa and Mastercard (16 digits), American Express (15). One random number in ten
+# passes their check digit, so loose separators are accepted only between the usual
+# groups: otherwise a table row like "4.1 1.1 1.1 ..." could be taken for a card.
+_TIGHT = rf"(?:[\s-]|{_INVISIBLE}{{1,3}})?"
+_CARD_RE = re.compile(
+    rf"(?<!\w)(?:(?=4|5[1-5]|2[2-7])(?:\d(?:{_TIGHT}\d){{15}}|\d{{4}}(?:{_SEP}\d{{4}}){{3}})"
+    rf"|(?=3[47])(?:\d(?:{_TIGHT}\d){{14}}|\d{{4}}{_SEP}\d{{6}}{_SEP}\d{{5}}))(?!\w)"
+)
 # Letters may replace digits (LMNPQRSTUV) when two people would get the same code.
 _D = "[0-9LMNPQRSTUV]"
 _TAX_CODE_RE = re.compile(
-    rf"(?<!\w)[A-Z]{{6}}{_D}{{2}}[A-EHLMPRST]{_D}{{2}}[A-Z]{_D}{{3}}[A-Z](?!\w)", re.IGNORECASE
+    r"(?<!\w)"
+    + _SEP.join(["[A-Z]"] * 6 + [_D] * 2 + ["[A-EHLMPRST]"] + [_D] * 2 + ["[A-Z]"] + [_D] * 3 + ["[A-Z]"])
+    + r"(?!\w)"
 )
 _EMAIL_RE = re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63})+")
 # Written with the international or trunk prefix: +39 ..., 0049 ..., 07121 ...
@@ -54,8 +70,26 @@ _TAX_ODD = [1, 0, 5, 7, 9, 13, 15, 17, 19, 21]
 _TAX_ODD_LETTERS = _TAX_ODD + [2, 4, 18, 20, 11, 3, 6, 8, 12, 14, 16, 10, 22, 25, 24, 23]
 
 
+def _simplify(text: str) -> tuple[str, Sequence[int]]:
+    """Return (copy to search in, position in `text` of each of its characters).
+
+    The copy undoes what hides a code from a pattern but not from a reader:
+    look-alike characters ("\uff24\uff25\uff18\uff19") and invisible ones.
+    """
+    if text.isascii():  # nothing to undo
+        return text.upper(), range(len(text))
+    chars: list[str] = []
+    origin: list[int] = []
+    for i, c in enumerate(text):
+        simple = _INVISIBLE if unicodedata.category(c) == "Cf" else unicodedata.normalize("NFKC", c)
+        for s in simple.upper():  # can be more than one: "\ufb01" -> "FI"
+            chars.append(s)
+            origin.append(i)
+    return "".join(chars), origin
+
+
 def _compact(code: str) -> str:
-    return re.sub(r"[\s-]", "", code).upper()
+    return re.sub(r"\W", "", code)
 
 
 def _valid_iban(code: str) -> bool:
@@ -92,9 +126,26 @@ _CONTACTS = ((_EMAIL_RE, "(email hidden)"), (_PHONE_RE, "(phone hidden)"))
 
 def mask_pii(text: str, settings: Settings) -> str:
     """Replace sensitive data with a label that says what was there."""
-    for pattern, is_valid, label in _CHECKED:
-        text = pattern.sub(lambda m: label if is_valid(m[0]) else m[0], text)
+    simple, origin = _simplify(text)
+    found = [
+        (m.start(), m.end(), label)
+        for pattern, is_valid, label in _CHECKED
+        for m in pattern.finditer(simple)
+        if is_valid(m[0])
+    ]
     if settings.pii_mask_contacts:
-        for pattern, label in _CONTACTS:
-            text = pattern.sub(label, text)
-    return text
+        found += [
+            (m.start(), m.end(), label)
+            for pattern, label in _CONTACTS
+            for m in pattern.finditer(simple)
+        ]
+
+    # Cut the ORIGINAL text, so everything else stays exactly as it was.
+    parts: list[str] = []
+    position = 0
+    for start, end, label in sorted(found):
+        start, end = origin[start], origin[end - 1] + 1
+        if start >= position:
+            parts += [text[position:start], label]
+        position = max(position, end)  # overlapping finds: hide both
+    return "".join([*parts, text[position:]])

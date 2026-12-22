@@ -342,8 +342,10 @@ Known limitations:
   (`MAX_PDF_PAGES`, `MAX_EXTRACTED_CHARS`, `MAX_CHUNKS_PER_DOCUMENT`): `413`.
 - **Prompt structure**: sources and question are wrapped in tags, and any such tag
   written inside them is neutralized, so a document cannot fake a source.
-- **Logs**: failed logins, refused requests, uploads and database errors are one
-  JSON object per line. Never keys, questions, file names or document text
+- **Audit log**: failed logins, refused requests, database errors, new users, and who
+  used which document (upload, re-index, read, `/search`, `/ask`) are one JSON object
+  per line, on the terminal: keeping them, and protecting them from changes, is up to
+  whoever runs the server. Never keys, questions, file names or document text
   (uvicorn's access log is filtered too: `/search?q=...` would contain the question).
 - **Settings** are validated at startup. `ENVIRONMENT=production` refuses the
   development database password.
@@ -401,6 +403,8 @@ closes at 3:33") are not detectable this way: the citation lets the user check t
 
 - The first group has **check digits**, which are verified: a long number that merely
   looks like an IBAN is left alone. No false alarm on 232 chunks of real PDFs.
+- Unusual separators (`DE89.3704...`), invisible characters and look-alike ones are
+  recognized too. The search runs on a simplified copy; the text around is unchanged.
 - `/ask` hides the data **before** the model reads the sources: it cannot reveal what
   it never saw, whatever the question asks. `/search` and `/chunks` hide it in the
   text they return (so there `char_start`/`char_end` refer to the original page).
@@ -408,7 +412,10 @@ closes at 3:33") are not detectable this way: the citation lets the user check t
 Limits:
 - only the results are cleaned: the PDF on disk and the text in the database are not,
   so protect those (disk encryption, backups) as sensitive;
-- names, addresses, health data and other countries' ID numbers are not recognized;
+- names, addresses, health data and other countries' ID numbers are not recognized,
+  nor is a code written in words or with other text in the middle;
+- a card has a single check digit, which 1 random number in 10 passes: in a table full
+  of 4-digit numbers, four in a row can be hidden by mistake;
 - when the answer IS a hidden value, the model usually says "I don't know": the user
   is not told that the value exists but is hidden.
 

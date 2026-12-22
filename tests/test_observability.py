@@ -19,7 +19,10 @@ from app.main import app
 from app.routers import search as search_router
 from app.routers import upload as upload_router
 from app.services import storage
+from app.services.extraction import ExtractedDocument
+from scripts import create_api_key
 from tests.conftest import DB_AVAILABLE, FAKE_USER
+from tests.test_rag import _hit, fake_pipeline  # noqa: F401  (fixture)
 
 
 @pytest.fixture(autouse=True)
@@ -98,6 +101,63 @@ def test_upload_is_audited_without_file_name(client, memory_documents, monkeypat
     [event] = _events(caplog, "upload")
     assert event["chunks"] == 4 and event["user_id"] == FAKE_USER.id
     assert "private-name" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "reply,score,status,sources",
+    [
+        ("Secret answer [1].", 0.9, "answered", 2),
+        ("Secret answer.", 0.9, "unverified", 2),
+        ("I don't know based on the documents.", 0.9, "refused", 2),
+        ("", 0.01, "refused", 0),  # nothing relevant: the model is not called
+    ],
+)
+def test_questions_are_audited_without_their_text(
+    client, fake_pipeline, caplog, reply, score, status, sources  # noqa: F811
+):
+    hits = [_hit(1, score, "Secret document"), _hit(2, score, "Secret document")]
+    fake_pipeline["hits"], fake_pipeline["reply"] = hits, reply
+    client.post("/ask", json={"question": "Secret question?"})
+    [event] = _events(caplog, "ask")
+    assert event["user_id"] == FAKE_USER.id
+    assert event["status"] == status and event["sources_given"] == sources
+    # What the model READ, cited or not.
+    assert event["documents"] == ([hits[0].document_id] if sources else [])
+    assert "Secret" not in caplog.text
+
+
+def test_reading_documents_is_audited(client, monkeypatch, caplog):
+    doc = "a" * 32
+    monkeypatch.setattr(search_router, "embed_query", lambda q, s: None)
+    monkeypatch.setattr(db, "search_similar", lambda *a, **k: [_hit(1, 0.9, "Secret text")])
+    monkeypatch.setattr(db, "document_owned_by", lambda *a: True)
+    monkeypatch.setattr(
+        upload_router, "load_chunks", lambda d, s: (ExtractedDocument(pages=[]), [])
+    )
+    monkeypatch.setattr(upload_router, "index_stored_document", lambda d, s: 7)
+    client.get("/search", params={"q": "Secret question"})
+    client.get(f"/documents/{doc}/chunks")
+    client.post(f"/documents/{doc}/index")
+
+    [search] = _events(caplog, "search")
+    assert search["results"] == 1 and len(search["documents"]) == 1
+    [read] = _events(caplog, "document_read")
+    assert read["document_id"] == doc
+    [index] = _events(caplog, "reindex")
+    assert index["document_id"] == doc and index["chunks"] == 7
+    assert {search["user_id"], read["user_id"], index["user_id"]} == {FAKE_USER.id}
+    assert "Secret" not in caplog.text
+
+
+def test_new_user_is_audited_without_the_key(monkeypatch, caplog, capsys):
+    monkeypatch.setattr(db, "init_schema", lambda s: None)
+    monkeypatch.setattr(db, "create_user", lambda *a: 42)
+    monkeypatch.setattr(create_api_key, "generate_api_key", lambda: "my-secret-key")
+    monkeypatch.setattr("sys.argv", ["create_api_key", "alice"])
+    assert create_api_key.main() == 0
+    [event] = _events(caplog, "user_created")
+    assert event["user_id"] == 42
+    assert "my-secret-key" not in caplog.text and "my-secret-key" in capsys.readouterr().out
 
 
 def test_audit_values_cannot_forge_log_lines(caplog):

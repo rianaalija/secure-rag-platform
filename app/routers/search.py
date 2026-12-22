@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Query
 
 from app.auth import User, current_user
 from app.config import Settings, get_settings
+from app.logging_config import audit
 from app.rate_limit import rate_limit
 from app.schemas import ErrorResponse, SearchHitOut, SearchResponse
 from app.services.embeddings import embed_query
@@ -39,6 +40,12 @@ def search(  # plain `def`: embedding and database work is blocking (see ask.py)
     k = settings.search_top_k if top_k is None else top_k
     query_vec = embed_query(q, settings)
     hits = db.search_similar(settings, query_vec, k, owner_id=user.id)
+    audit(
+        "search",
+        user_id=user.id,
+        results=len(hits),
+        documents=sorted({h.document_id for h in hits}),
+    )
 
     return SearchResponse(
         query=q,

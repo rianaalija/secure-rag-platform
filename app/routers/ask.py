@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends
 
 from app.auth import User, current_user
 from app.config import Settings, get_settings
+from app.logging_config import audit
 from app.rate_limit import rate_limit
 from app.schemas import AskRequest, AskResponse, CitationOut, ErrorResponse
 from app.services.rag import answer_question
@@ -40,6 +41,13 @@ def ask(
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> AskResponse:
     result = answer_question(body.question, settings, body.top_k, owner_id=user.id)
+    audit(
+        "ask",
+        user_id=user.id,
+        status=result.status,
+        sources_given=result.sources_given,
+        documents=result.documents_given,
+    )
     return AskResponse(
         question=result.question,
         answer=result.answer,
