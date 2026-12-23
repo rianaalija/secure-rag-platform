@@ -154,7 +154,7 @@ def test_failed_reindex_keeps_the_old_chunks(document):
         db.replace_document_chunks(
             Settings(), document_id, [(0, 1, "new", vec), (0, 1, "new", vec)]
         )
-    hits = db.search_similar(Settings(), vec, 5, owner_id=owner)
+    hits = db.search_similar(Settings(), vec, 5, owner_id=owner, text="old")
     assert [h.text for h in hits] == ["old"]
 
 
@@ -195,7 +195,7 @@ def test_concurrent_reindex_of_the_same_document(document):
             4, lambda: db.replace_document_chunks(Settings(), document_id, rows)
         )
         assert errors == []
-    assert len(db.search_similar(Settings(), vec, 100, owner_id=owner)) == 40
+    assert len(db.search_similar(Settings(), vec, 100, owner_id=owner, text="text")) == 40
 
 
 @pytest.fixture
@@ -273,6 +273,57 @@ def test_small_tenant_is_found_next_to_a_dominant_one(empty_database):
             naive = conn.run(db._SEARCH_SQL.format(exact=""), q=query, k=5, owner=small)
     assert len(naive) < 5
 
-    hits = db.search_similar(s, query, 5, owner_id=small)
+    hits = db.search_similar(s, query, 5, owner_id=small, text="small")
+    # (Order comes from merging two searches, not from the score alone.)
     assert [h.document_id for h in hits] == ["small"] * 5
-    assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
+
+
+# ------------------------------------------------------------ hybrid search
+
+
+def test_exact_words_find_a_chunk_far_in_meaning(empty_database):
+    """A code or a name: the vectors miss it, the words do not."""
+    s = empty_database
+    db.init_schema(s)
+    rng = np.random.default_rng(1)
+    query = _unit(rng.normal(size=DIM))
+    owner = db.create_user(s, "u", "h")
+    db.insert_document(s, "doc", owner, "doc.pdf")
+    rows = [(i, 1, "unrelated words", _unit(query + rng.normal(size=DIM) * 0.1)) for i in range(30)]
+    rows.append((30, 7, "Host your code on the GitLab server.", _unit(rng.normal(size=DIM))))
+    db.replace_document_chunks(s, "doc", rows)
+
+    vector_only = db.search_similar(s, query, 5, owner_id=owner, text="")
+    assert 7 not in [h.page_number for h in vector_only]
+    hits = db.search_similar(s, query, 5, owner_id=owner, text="Which server hosts the code?")
+    assert hits[0].page_number == 7
+
+
+def test_exact_words_never_cross_users(empty_database):
+    s = empty_database
+    db.init_schema(s)
+    vec = _unit(np.ones(DIM))
+    me, other = db.create_user(s, "me", "h1"), db.create_user(s, "other", "h2")
+    db.insert_document(s, "mine", me, "a.pdf")
+    db.insert_document(s, "theirs", other, "b.pdf")
+    db.replace_document_chunks(s, "mine", [(0, 1, "nothing here", vec)])
+    db.replace_document_chunks(s, "theirs", [(0, 1, "secret GitLab password", vec)])
+    hits = db.search_similar(s, vec, 5, owner_id=me, text="GitLab password")
+    assert [h.document_id for h in hits] == ["mine"]
+
+
+@pytest.mark.parametrize("text", ["", "?!", "'; DROP TABLE chunks;--", "a & b | !c <-> d:*", "è 漢字 😀"])
+def test_any_question_text_is_safe(document, text):
+    document_id, owner = document
+    vec = _unit(np.ones(DIM))
+    db.replace_document_chunks(Settings(), document_id, [(0, 1, "drop table chunks", vec)])
+    assert len(db.search_similar(Settings(), vec, 5, owner_id=owner, text=text)) == 1
+
+
+def test_word_index_is_added_to_an_older_database(empty_database):
+    db.init_schema(empty_database)
+    with db.connection(empty_database) as conn:
+        conn.run("ALTER TABLE chunks DROP COLUMN tsv")
+    db.init_schema(empty_database)
+    with db.connection(empty_database) as conn:
+        assert conn.run("SELECT 1 FROM pg_attribute WHERE attrelid = CAST('chunks' AS regclass) AND attname = 'tsv'")

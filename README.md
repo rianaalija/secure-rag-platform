@@ -4,18 +4,19 @@ A FastAPI backend for a secure Retrieval-Augmented Generation (RAG) system over
 PDF documents. It is built incrementally; security is a first-class concern from
 day one (hence *Secure* RAG).
 
-**Status:** Weeks 1–5 complete and tested: upload, chunking, embeddings, semantic
+**Status:** Weeks 1–6 complete and tested: upload, chunking, embeddings, hybrid
 search over Postgres/pgvector, question answering with a local LLM and verified page
-citations, and AI security (API keys with per-user documents, rate limiting,
-prompt-injection defences, sensitive data hidden in results and logs).
-Next: Week 6, evaluation.
+citations, AI security (API keys with per-user documents, rate limiting,
+prompt-injection defences, sensitive data hidden in results and logs), and a
+measured evaluation on 52 questions with known answers.
+Next: Week 7, Docker and document management.
 
 > Roadmap: upload & API (Week 1), text extraction & chunking (Week 2),
 > embeddings + pgvector (Week 3), RAG pipeline (Week 4), then:
 > - **Week 5, AI security (done):** auto-indexing upload, API-key authentication
 >   with per-user documents, per-user rate limiting, prompt-injection defences,
 >   sensitive data.
-> - **Week 6, evaluation:** a question set with expected answers.
+> - **Week 6, evaluation (done):** 52 questions with known answers; hybrid search.
 > - **Week 7, Docker/production + user flow:** store the original filename in
 >   the DB, `GET /documents`, `PATCH /documents/{id}` rename,
 >   `DELETE /documents/{id}`.
@@ -80,8 +81,9 @@ secure-rag-platform/
 ├── scripts/
 │   ├── init_db.py         # create the DB schema manually
 │   ├── create_api_key.py  # create a user and print their key once
-│   └── eval_injection.py  # measure prompt injections on the real model
-├── evals/                 # attack and look-alike documents used by the measure
+│   ├── eval_injection.py  # measure prompt injections on the real model
+│   └── eval_rag.py        # measure retrieval, answers and refusals (Week 6)
+├── evals/                 # attack documents and questions with known answers
 ├── docker-compose.yml     # Postgres + pgvector (Week 3)
 ├── tests/
 │   ├── test_upload.py     # happy path and error cases
@@ -252,7 +254,7 @@ Design notes:
 `POST /ask` runs the RAG pipeline:
 
 1. **retrieval** — embed the question and fetch the closest chunks;
-2. **threshold** — drop chunks below `ASK_MIN_SCORE`; if none is left, reply
+2. **threshold** — if even the best chunk is below `ASK_MIN_SCORE`, reply
    "I don't know" **without calling the LLM** (fast, and unrelated or
    manipulative questions never reach the model);
 3. **prompt** — the chunks become numbered sources `[1]..[n]` inside `<source>`
@@ -355,11 +357,9 @@ Known limitations:
 Known limitations, measured with the default 2B model:
 - **Prompt injection is reduced, not solved**: see the next section.
 - **`answered` is not "correct"**: it means a real source is cited, not that the
-  source supports the sentence. On questions close to the topic but without an
-  answer in the sources, the model refused only about half of the time.
-- **Italian or German questions on English documents** retrieve worse: the
-  embedding model is trained on English. In one test the right page was not
-  retrieved and the model answered by citing a page about another module.
+  source supports the sentence. See the evaluation below for how often it is wrong.
+- **Italian or German questions on English documents** are answered worse: see
+  the evaluation below.
 
 ## Prompt injection (Week 5, step 4)
 
@@ -419,8 +419,58 @@ Limits:
 - when the answer IS a hidden value, the model usually says "I don't know": the user
   is not told that the value exists but is hidden.
 
+## Evaluation (Week 6)
+
+52 questions on three real university PDFs, each with the expected page and fact:
+35 with an answer (in English, Italian and German), 12 on the same topics but without
+an answer, 5 off topic. Run with `python -m scripts.eval_rag check | retrieval | full`.
+
+- **The labels are checked first**: every expected fact must be on its page, every
+  "no answer" topic must be absent from the document. This check found 5 wrong
+  questions before any model ran.
+- **Correct** = the right fact AND a citation of the right page; for the others, a
+  refusal.
+- The questions are split in advance: changes were chosen looking only at "dev";
+  "heldout" says whether they hold on questions not looked at.
+- The PDFs are not in the repository: the script finds them in `uploads/` by their
+  SHA-256, so the numbers always refer to the same files.
+
+| Correct | Semantic search only | Hybrid search |
+|---|---|---|
+| Answers, dev | 10/18 | **13/18** |
+| Answers, heldout | 11/17 | **14/17** |
+| Refusals (no answer or off topic) | 17/17 | 17/17 |
+
+Most failures were in **retrieval**: the model refused because the right page was
+not among its sources. The vectors miss exact codes and names ("WIB56", "GitLab"),
+and the 5 chunks of a 2-page exercise lost against the 219 of an 86-page handbook.
+**Hybrid search** adds PostgreSQL full-text search (a `tsvector` column with a GIN
+index) and merges the two rankings by rank (reciprocal rank fusion). Because a chunk
+found by its words can be far in meaning, `ASK_MIN_SCORE` now applies to the best
+chunk: below it, no model call; above it, all chunks go to the model. Answers also got
+faster (about 5 s instead of 9 s each, on CPU).
+
+Tried and not kept: a multilingual embedding model
+(`paraphrase-multilingual-MiniLM-L12-v2`) found the right page for 12 of the 18
+dev questions instead of 11: within noise, for a model three times larger.
+
+What the numbers say about the system:
+- **English: 18 of 19 correct.** Italian 5/8, German 4/8: the words of the question
+  do not match the English document, so hybrid search helps less.
+- **2 answers are wrong but look reliable** (cited, status `answered`): an Italian
+  question answered with a page number instead of the module code, and one with a
+  vague server name. Two more cite the wrong page with the right fact.
+- **Refusals were all correct here**, including the 12 questions on the same topics.
+  An earlier informal test had found the model answering about half of those: this
+  set does not reproduce it, which says more about the size of the set than about
+  the model.
+
+Limits: the sets are small (a difference of one or two questions is noise); the
+questions were written after reading the documents, often with their words, which favours
+search by words; the "fact" check is a pattern, so a right answer worded
+differently counts as wrong.
+
 ## Next step
 
-Week 6, evaluation: a question set with expected answers, to measure retrieval,
-refusals and citations. Already known weak points: Italian or German questions on
-English documents, and refusals on questions close to the topic.
+Week 7: Docker for the whole app, and document management (list, rename, delete),
+which also covers deleting data on request.

@@ -37,7 +37,7 @@ def fake_pipeline(monkeypatch):
     """Replace retrieval and LLM; return a dict to configure and inspect them."""
     state = {"hits": [], "reply": "", "llm_calls": [], "top_k": None, "owner_id": None}
 
-    def fake_search(settings, query_embedding, top_k, *, owner_id):
+    def fake_search(settings, query_embedding, top_k, *, owner_id, text):
         state["top_k"] = top_k
         state["owner_id"] = owner_id
         return state["hits"]
@@ -170,12 +170,14 @@ def test_no_relevant_chunks_refuses_without_calling_llm(fake_pipeline):
     assert fake_pipeline["llm_calls"] == []  # cheap and safe: the LLM never saw it
 
 
-def test_low_score_chunks_are_not_given_to_llm(fake_pipeline):
-    fake_pipeline["hits"] = [_hit(1, 0.6, "good"), _hit(2, 0.05, "noise")]
+def test_weak_chunks_go_along_with_a_strong_one(fake_pipeline):
+    """Chunks found by their exact words can be far in meaning: the threshold
+    decides WHETHER to answer (on the best chunk), not which chunks to keep."""
+    fake_pipeline["hits"] = [_hit(1, 0.6, "good"), _hit(2, 0.05, "found by its words")]
     fake_pipeline["reply"] = "Answer [1]."
     result = rag.answer_question("q", Settings(), owner_id=1)
-    assert result.sources_given == 1
-    assert "noise" not in fake_pipeline["llm_calls"][0][1]["content"]
+    assert result.sources_given == 2
+    assert "found by its words" in fake_pipeline["llm_calls"][0][1]["content"]
 
 
 def test_llm_refusal_is_reported_as_not_answered(fake_pipeline):

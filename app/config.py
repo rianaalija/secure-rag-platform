@@ -84,8 +84,8 @@ class Settings(BaseSettings):
     llm_timeout_s: float = Field(default=120.0, gt=0)
     # How many chunks the /ask endpoint gives the LLM.
     ask_top_k: int = Field(default=5, ge=1)
-    # Chunks scoring below this cosine similarity are not given to the LLM.
-    # If none is left, /ask answers "I don't know" without calling the LLM.
+    # If even the best chunk is below this cosine similarity, /ask answers
+    # "I don't know" without calling the LLM.
     ask_min_score: float = Field(default=0.2, ge=0.0, le=1.0)
     # An answer that cites no valid source is always returned with
     # status="unverified" and answered=false. With this flag its text is also

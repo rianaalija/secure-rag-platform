@@ -2,7 +2,7 @@
 
 Pipeline for one question:
 1. retrieval  - embed the question, fetch the closest chunks from pgvector;
-2. filtering  - drop chunks below `ask_min_score`; if nothing is left, answer
+2. filtering  - if even the best chunk is below `ask_min_score`, answer
                 "I don't know" WITHOUT calling the LLM (cheap and safe);
                 sentences that look like instructions to the model are removed
                 from the chunks (see injection.py), and sensitive data is
@@ -197,9 +197,12 @@ def answer_question(
     k = settings.ask_top_k if top_k is None else top_k
 
     # 1-2. Retrieval + filtering
-    hits = db.search_similar(settings, embed_query(question, settings), k, owner_id=owner_id)
-    hits = [h for h in hits if h.score >= settings.ask_min_score]
-    if not hits:
+    hits = db.search_similar(
+        settings, embed_query(question, settings), k, owner_id=owner_id, text=question
+    )
+    # The threshold decides WHETHER to answer, from the best chunk. The others all
+    # go to the model: one found by its exact words can be far in meaning.
+    if not hits or max(h.score for h in hits) < settings.ask_min_score:
         return RagAnswer(question=question, answer=REFUSAL, status="refused")
     # Before the model reads them: it cannot reveal what it never saw.
     cleaned = [remove_injections(mask_pii(h.text, settings)) for h in hits]

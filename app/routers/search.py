@@ -39,7 +39,7 @@ def search(  # plain `def`: embedding and database work is blocking (see ask.py)
 ) -> SearchResponse:
     k = settings.search_top_k if top_k is None else top_k
     query_vec = embed_query(q, settings)
-    hits = db.search_similar(settings, query_vec, k, owner_id=user.id)
+    hits = db.search_similar(settings, query_vec, k, owner_id=user.id, text=q)
     audit(
         "search",
         user_id=user.id,

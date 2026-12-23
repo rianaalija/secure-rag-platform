@@ -3,6 +3,9 @@
 Everything related to the DB lives here: schema creation, insertion of chunks
 with their embeddings, and similarity search.
 
+Search is HYBRID: by meaning (pgvector) and by exact words (PostgreSQL full-text
+search), see `search_similar`.
+
 Key pgvector concepts:
 - the `vector(N)` type stores a vector of N numbers (N = 384 for us);
 - the `<=>` operator computes the **cosine distance** between two vectors;
@@ -41,6 +44,10 @@ logger = logging.getLogger("secure_rag")
 
 # Key of the Postgres advisory lock that serializes schema creation.
 _SCHEMA_LOCK = 727_001
+# Candidates taken from EACH of the two searches before merging them.
+_CANDIDATES = 40
+# Constant of reciprocal rank fusion (see `search_similar`); 60 is the usual value.
+_RRF_K = 60
 # Chunks sent to Postgres per INSERT.
 _INSERT_BATCH = 200
 # SQLSTATEs meaning "try later", not "wrong configuration": too many
@@ -307,6 +314,15 @@ def init_schema(settings: Settings) -> None:
                 )
                 """
             )
+            # Week 6: the words of each chunk, for the search by exact words. A
+            # generated column is always in step with `text`. "english" drops
+            # words like "the" and reduces "hosted" and "hosts" to "host".
+            # ADD COLUMN, not in CREATE TABLE: databases made before also get it.
+            conn.run(
+                "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS tsv tsvector "
+                "GENERATED ALWAYS AS (to_tsvector('english', text)) STORED"
+            )
+            conn.run("CREATE INDEX IF NOT EXISTS chunks_tsv_idx ON chunks USING gin (tsv)")
             # (No separate index on chunks.document_id: the UNIQUE constraint above
             # already creates one that starts with document_id.)
             # HNSW index for fast (approximate) similarity searches.
@@ -476,6 +492,23 @@ _SEARCH_SQL = """
     LIMIT :k
 """
 
+# The question becomes "word1 | word2 | ...": any word may match, and chunks with
+# more of them, and rarer ones, rank higher. Postgres extracts the words itself
+# (quote_literal), so no character of the question can change the query.
+_WORDS_SQL = """
+    SELECT c.document_id, c.chunk_index, c.page_number, c.text,
+           1 - (c.embedding <=> CAST(:q AS vector)) AS score
+    FROM chunks c
+    JOIN documents d ON d.document_id = c.document_id,
+         to_tsquery('english', (
+             SELECT coalesce(string_agg(quote_literal(lexeme), ' | '), '')
+             FROM unnest(to_tsvector('english', :text))
+         )) AS query
+    WHERE d.owner_id = :owner AND c.tsv @@ query
+    ORDER BY ts_rank(c.tsv, query) DESC
+    LIMIT :k
+"""
+
 
 def search_similar(
     settings: Settings,
@@ -483,9 +516,16 @@ def search_similar(
     top_k: int,
     *,
     owner_id: int,
+    text: str,
 ) -> list[SearchHit]:
-    """Return the `top_k` chunks most similar to the question's vector,
-    among the documents owned by `owner_id`.
+    """Return the `top_k` chunks closest to the question, among the documents
+    owned by `owner_id`.
+
+    Two searches, merged. By meaning (`query_embedding`) finds paraphrases, but
+    misses codes and names ("WIB56", "GitLab"); by exact words (`text`) is the
+    opposite. Each gives its 40 best; a chunk then scores 1/(60 + its rank) in
+    each list (reciprocal rank fusion). Ranks, not raw scores, because the two
+    scores are not comparable. `score` stays the cosine similarity.
 
     `owner_id` is keyword-only with no default, so a caller cannot forget it.
     The filter lives here (not in the routers) so every path to the data is
@@ -499,15 +539,26 @@ def search_similar(
     2. if rows are still missing, repeat without the index. The result is exact,
        and cheap precisely here, because this user owns few of the chunks.
     """
-    params = {"q": query_embedding, "k": top_k, "owner": owner_id}
+    k = max(top_k, _CANDIDATES)
+    params = {"q": query_embedding, "k": k, "owner": owner_id}
     # SET LOCAL only works inside a transaction, and ends with it: the pooled
     # connection goes back without leftovers.
     with connection(settings) as conn, _transaction(conn):
         conn.run("SET LOCAL hnsw.iterative_scan = strict_order")
-        rows = conn.run(_SEARCH_SQL.format(exact=""), **params)
-        if len(rows) < top_k:
+        by_meaning = conn.run(_SEARCH_SQL.format(exact=""), **params)
+        if len(by_meaning) < k:
             # An index can only serve "ORDER BY distance"; "+ 0" rules it out.
-            rows = conn.run(_SEARCH_SQL.format(exact="+ 0"), **params)
+            by_meaning = conn.run(_SEARCH_SQL.format(exact="+ 0"), **params)
+        by_words = conn.run(_WORDS_SQL, text=text, **params)
+
+    fused: dict[tuple[str, int], float] = {}
+    rows = {}
+    for ranking in (by_meaning, by_words):
+        for rank, r in enumerate(ranking, start=1):
+            key = (r[0], r[1])  # document_id, chunk_index
+            fused[key] = fused.get(key, 0.0) + 1 / (_RRF_K + rank)
+            rows[key] = r
+    best = sorted(fused, key=fused.__getitem__, reverse=True)[:top_k]
     return [
         SearchHit(
             document_id=r[0],
@@ -516,5 +567,5 @@ def search_similar(
             text=r[3],
             score=float(r[4]),
         )
-        for r in rows
+        for r in (rows[key] for key in best)
     ]
